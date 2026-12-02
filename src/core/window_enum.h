@@ -49,6 +49,13 @@ struct WindowEntry
 /// tested) without a desktop full of real windows.
 [[nodiscard]] bool ShouldManageWindow(HWND window);
 
+namespace detail
+{
+/// Pure form of the visibility test inside ShouldManageWindow, so the minimized-but-hidden case
+/// can be covered without a desktop full of real windows.
+[[nodiscard]] bool IsPresentOnScreen(bool hasVisibleStyle, bool isWindowVisible, bool minimized);
+} // namespace detail
+
 /// Full exe path of the process that owns the window, or empty when it cannot be read.
 ///
 /// Fails for elevated processes when we run unelevated; that is a permission reality, not a bug,

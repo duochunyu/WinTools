@@ -1,5 +1,6 @@
 #include "test_framework.h"
 
+#include "core/window_enum.h"
 #include "core/window_layout.h"
 
 using namespace wintools::core;
@@ -38,12 +39,20 @@ RECT MakeRect(int left, int top, int width, int height)
     return RECT{ left, top, left + width, top + height };
 }
 
-/// Calls the six-argument planner with the work area equal to the display, which is the common
-/// case on a desktop without a taskbar-side dock.
+/// Calls the planner with the work area equal to the display, which is the common case on a
+/// desktop without a taskbar-side dock.
 PlacementPlan Plan(const WindowSnapshot& window, const MonitorSnapshot& savedMonitor,
     const Rect& currentMonitor, const RECT& actual)
 {
     return PlanPlacement(window, savedMonitor, currentMonitor, currentMonitor, actual, false);
+}
+
+/// As Plan, but for a window the user has minimized since the layout was captured.
+PlacementPlan PlanMinimized(const WindowSnapshot& window, const MonitorSnapshot& savedMonitor,
+    const RECT& actual, RestoreScope scope)
+{
+    return PlanPlacement(window, savedMonitor, savedMonitor.rect, savedMonitor.rect, actual,
+        false, scope, true);
 }
 
 } // namespace
@@ -114,6 +123,37 @@ WINTOOLS_TEST(Placement_ToleratesSmallDrift)
     CHECK(Plan(window, monitor, monitor.rect, clearlyOff).move);
 }
 
+// A window the user minimized by hand still reports its pre-minimize rectangle, so the geometry
+// alone says "already in place". An explicit restore must still send it a placement - otherwise
+// SW_RESTORE is never issued and the window stays hidden on the taskbar.
+WINTOOLS_TEST(Placement_MinimizedWindowIsRestoredOnExplicitApply)
+{
+    const auto window = MakeWindow(100, 80, 900, 700);
+    const auto monitor = MakeMonitor(0, 0, 1920, 1080);
+    const RECT stillAtSavedSpot = MakeRect(100, 80, 900, 700);
+
+    const PlacementPlan plan = PlanMinimized(window, monitor, stillAtSavedSpot, RestoreScope::Exact);
+
+    CHECK(plan.move);
+    CHECK_EQ(plan.target.left, 100);
+    CHECK_EQ(plan.target.top, 80);
+    CHECK(!plan.minimized);
+}
+
+// A monitor waking up must not undo a minimization the user chose. Homecoming leaves the window
+// alone even though its normal rectangle still matches the target.
+WINTOOLS_TEST(Homecoming_DoesNotUndoAUserMinimization)
+{
+    const auto window = MakeWindow(100, 80, 900, 700);
+    const auto monitor = MakeMonitor(0, 0, 1920, 1080);
+    const RECT stillAtSavedSpot = MakeRect(100, 80, 900, 700);
+
+    const PlacementPlan plan =
+        PlanMinimized(window, monitor, stillAtSavedSpot, RestoreScope::Homecoming);
+
+    CHECK(!plan.move);
+}
+
 // A window that a program resized itself must be restored to the captured size, not just moved.
 WINTOOLS_TEST(Placement_RestoresSizeNotOnlyPosition)
 {
@@ -153,6 +193,19 @@ WINTOOLS_TEST(Placement_EachWindowFollowsItsOwnDisplay)
     CHECK(planA.target.right <= ultrawideNow.left + ultrawideNow.width);
     CHECK(planB.target.left >= smallNow.left);
     CHECK(planB.target.right <= smallNow.left + smallNow.width);
+}
+
+// TdxW clears WS_VISIBLE when minimized, so both the style bit and IsWindowVisible turn false.
+// It is still a real window on the taskbar and must stay eligible for a layout restore.
+WINTOOLS_TEST(WindowEnum_MinimizedWindowIsPresentEvenWithoutVisibleStyle)
+{
+    using detail::IsPresentOnScreen;
+
+    CHECK(IsPresentOnScreen(true, true, false));  // ordinary visible window
+    CHECK(!IsPresentOnScreen(true, false, false)); // hidden window
+    CHECK(!IsPresentOnScreen(false, true, false)); // style says hidden
+    CHECK(IsPresentOnScreen(false, false, true));  // TdxW minimized
+    CHECK(IsPresentOnScreen(true, true, true));    // normal minimized window
 }
 
 // --- Dock modes -----------------------------------------------------------------------------
@@ -496,4 +549,14 @@ WINTOOLS_TEST(Homecoming_AppliesTheLayoutWhenTheDisplayChangedSize)
 
     CHECK(plan.move);
     CHECK_EQ(plan.target.right, 2560);
+}
+
+// ERROR_ACCESS_DENIED from SetWindowPlacement means UIPI refused the cross-integrity-level call,
+// which the status line turns into a "relaunch elevated" hint. Other failures stay generic.
+WINTOOLS_TEST(AccessDenied_IsRecognisedAsIntegrityRejection)
+{
+    CHECK(IsPlacementAccessDenied(ERROR_ACCESS_DENIED));
+    CHECK(!IsPlacementAccessDenied(ERROR_INVALID_PARAMETER));
+    CHECK(!IsPlacementAccessDenied(ERROR_SUCCESS));
+    CHECK(!IsPlacementAccessDenied(ERROR_FILE_NOT_FOUND));
 }

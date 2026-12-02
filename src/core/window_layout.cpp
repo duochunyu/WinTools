@@ -13,6 +13,11 @@
 namespace wintools::core
 {
 
+bool IsPlacementAccessDenied(DWORD error)
+{
+    return error == ERROR_ACCESS_DENIED;
+}
+
 namespace
 {
 
@@ -36,7 +41,8 @@ void ScreenToWorkArea(HMONITOR monitor, RECT& rect)
     rect.bottom -= offsetY;
 }
 
-bool ApplyPlacementOnce(HWND window, const RECT& targetScreenRect, bool minimized, bool maximized)
+bool ApplyPlacementOnce(
+    HWND window, const RECT& targetScreenRect, bool minimized, bool maximized, DWORD* errorOut)
 {
     const HMONITOR monitor = ::MonitorFromRect(&targetScreenRect, MONITOR_DEFAULTTOPRIMARY);
 
@@ -44,6 +50,11 @@ bool ApplyPlacementOnce(HWND window, const RECT& targetScreenRect, bool minimize
     placement.length = sizeof(placement);
     if (!::GetWindowPlacement(window, &placement))
     {
+        const DWORD error = ::GetLastError();
+        if (errorOut)
+        {
+            *errorOut = error;
+        }
         util::LogWarn(L"GetWindowPlacement failed for {:#x}", reinterpret_cast<uintptr_t>(window));
         return false;
     }
@@ -66,6 +77,15 @@ bool ApplyPlacementOnce(HWND window, const RECT& targetScreenRect, bool minimize
 
     if (!::SetWindowPlacement(window, &placement))
     {
+        const DWORD error = ::GetLastError();
+        if (errorOut)
+        {
+            *errorOut = error;
+        }
+        util::LogWarn(L"SetWindowPlacement failed: hwnd={:#x} show={} err={} target=({},{},{},{})",
+            reinterpret_cast<uintptr_t>(window), placement.showCmd, error,
+            placement.rcNormalPosition.left, placement.rcNormalPosition.top,
+            placement.rcNormalPosition.right, placement.rcNormalPosition.bottom);
         return false;
     }
 
@@ -77,6 +97,13 @@ bool ApplyPlacementOnce(HWND window, const RECT& targetScreenRect, bool minimize
         placement.showCmd = SW_SHOWMAXIMIZED;
         if (!::SetWindowPlacement(window, &placement))
         {
+            const DWORD error = ::GetLastError();
+            if (errorOut)
+            {
+                *errorOut = error;
+            }
+            util::LogWarn(L"SetWindowPlacement (maximize) failed: hwnd={:#x} err={}",
+                reinterpret_cast<uintptr_t>(window), error);
             return false;
         }
     }
@@ -327,7 +354,8 @@ PlacementPlan PlanPlacement(
     const Rect& currentWorkArea,
     const RECT& actualNormalRect,
     bool actualMaximized,
-    RestoreScope scope)
+    RestoreScope scope,
+    bool actualMinimized)
 {
     PlacementPlan plan;
 
@@ -386,6 +414,17 @@ PlacementPlan PlanPlacement(
                && AbsDiff(actualNormalRect.top, plan.target.top) <= kPlacementTolerancePx
                && AbsDiff(actualNormalRect.right, plan.target.right) <= kPlacementTolerancePx
                && AbsDiff(actualNormalRect.bottom, plan.target.bottom) <= kPlacementTolerancePx;
+    }
+
+    // A minimized window still reports its pre-minimize rectangle through rcNormalPosition, so
+    // the comparison above can declare it "in place" while the window is in fact hidden on the
+    // taskbar. An explicit restore (the panel button / hotkey) must send it a placement so it
+    // comes back - ApplyPlacement uses SW_RESTORE for anything not meant to stay minimized.
+    // Homecoming deliberately leaves a window the user minimized on their own alone: that is
+    // their arrangement, not damage a display change did.
+    if (actualMinimized && scope == RestoreScope::Exact)
+    {
+        inPlace = false;
     }
 
     plan.move = !inPlace;
@@ -487,16 +526,27 @@ Layout CaptureLayout()
     return layout;
 }
 
-bool ApplyPlacement(HWND window, const RECT& targetScreenRect, bool minimized, bool maximized)
+bool ApplyPlacement(
+    HWND window, const RECT& targetScreenRect, bool minimized, bool maximized, DWORD* errorOut)
 {
-    if (ApplyPlacementOnce(window, targetScreenRect, minimized, maximized))
+    DWORD error = 0;
+    if (ApplyPlacementOnce(window, targetScreenRect, minimized, maximized, &error))
     {
         return true;
     }
 
     // Windows that were just re-parented or are mid-animation can reject the first call. One
     // retry covers that without turning a transient failure into a permanent one.
-    return ApplyPlacementOnce(window, targetScreenRect, minimized, maximized);
+    if (ApplyPlacementOnce(window, targetScreenRect, minimized, maximized, &error))
+    {
+        return true;
+    }
+
+    if (errorOut)
+    {
+        *errorOut = error;
+    }
+    return false;
 }
 
 RestoreStats RestoreLayout(const Layout& layout, RestoreScope scope)
@@ -617,7 +667,7 @@ RestoreStats RestoreLayout(const Layout& layout, RestoreScope scope)
 
         const PlacementPlan plan = PlanPlacement(*snapshot, savedMonitor->second,
             currentMonitor->second.rect, currentMonitor->second.workArea, windows[index].rect,
-            windows[index].maximized, scope);
+            windows[index].maximized, scope, windows[index].minimized);
 
         if (!plan.move)
         {
@@ -625,7 +675,9 @@ RestoreStats RestoreLayout(const Layout& layout, RestoreScope scope)
             continue;
         }
 
-        if (ApplyPlacement(windows[index].handle, plan.target, plan.minimized, plan.maximized))
+        DWORD placementError = 0;
+        if (ApplyPlacement(windows[index].handle, plan.target, plan.minimized, plan.maximized,
+                &placementError))
         {
             util::LogInfo(
                 L"placed {} at ({},{}) {}x{}",
@@ -640,6 +692,10 @@ RestoreStats RestoreLayout(const Layout& layout, RestoreScope scope)
         {
             util::LogWarn(L"failed placing {}", windows[index].appName);
             ++stats.failed;
+            if (IsPlacementAccessDenied(placementError))
+            {
+                ++stats.accessDenied;
+            }
         }
     }
 

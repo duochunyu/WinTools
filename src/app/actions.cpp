@@ -578,9 +578,16 @@ ActionResult RestoreSavedLayout(core::RestoreStats& stats, core::RestoreScope sc
     {
         notes.push_back(util::i18n::Format(L"{} 个已取消勾选", stats.skippedDisabled));
     }
-    if (stats.failed > 0)
+    if (stats.accessDenied > 0)
     {
-        notes.push_back(util::i18n::Format(L"{} 个摆放失败", stats.failed));
+        // UIPI rejection: the window runs at a higher integrity level than WinTools. Saying so
+        // beats a generic "placement failed" - the fix is to relaunch WinTools elevated.
+        notes.push_back(
+            util::i18n::Format(L"{} 个程序以管理员运行，需以管理员身份启动 WinTools", stats.accessDenied));
+    }
+    if (stats.failed - stats.accessDenied > 0)
+    {
+        notes.push_back(util::i18n::Format(L"{} 个摆放失败", stats.failed - stats.accessDenied));
     }
 
     if (!notes.empty())

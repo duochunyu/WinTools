@@ -117,6 +117,19 @@ RECT CapturedRectToScreen(HWND window, bool minimized, bool maximized)
 
 } // namespace
 
+namespace detail
+{
+/// Whether a window is present on screen, as a pure function of the flags Win32 reports.
+///
+/// A normal window is present when it carries WS_VISIBLE and IsWindowVisible agrees. A minimized
+/// one is present even when both say no: TdxW clears WS_VISIBLE on minimize, so losing it from
+/// the snapshot would make a restore report "not running" and never bring it back.
+bool IsPresentOnScreen(bool hasVisibleStyle, bool isWindowVisible, bool minimized)
+{
+    return minimized || (hasVisibleStyle && isWindowVisible);
+}
+} // namespace detail
+
 std::wstring GetProcessPathForWindow(HWND window)
 {
     DWORD pid = 0;
@@ -262,7 +275,14 @@ bool ShouldManageWindow(HWND window)
     const LONG_PTR style = ::GetWindowLongPtrW(window, GWL_STYLE);
     const LONG_PTR exStyle = ::GetWindowLongPtrW(window, GWL_EXSTYLE);
 
-    if (!HasStyle(style, WS_VISIBLE) || !::IsWindowVisible(window))
+    // A minimized window normally keeps WS_VISIBLE and IsWindowVisible true - it is hidden only
+    // in the sense that it has shrunk to the taskbar. Some programs (TdxW is one) clear
+    // WS_VISIBLE on minimize instead, which makes IsWindowVisible return false. Treating that as
+    // "not a window" drops it from the snapshot, and a layout restore then reports it as "not
+    // running" and can never bring it back. An iconic window is unambiguously real: keep it.
+    const bool minimized = ::IsIconic(window) != 0;
+    if (!detail::IsPresentOnScreen(
+            HasStyle(style, WS_VISIBLE), ::IsWindowVisible(window) != 0, minimized))
     {
         return false;
     }

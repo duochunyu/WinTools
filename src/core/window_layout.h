@@ -124,12 +124,20 @@ struct RestoreStats
     int missingWindow{};
     /// A placement call was made and rejected.
     int failed{};
+    /// Subset of failed: the rejection was ERROR_ACCESS_DENIED, i.e. the target window runs at a
+    /// higher integrity level than this process (UIPI). Callers turn this into a hint to relaunch
+    /// elevated rather than a generic "placement failed".
+    int accessDenied{};
 
     [[nodiscard]] bool IsClean() const
     {
         return failed == 0;
     }
 };
+
+/// True when a SetWindowPlacement failure means the calling process lacks the integrity level to
+/// touch the window (UIPI). Pure so the mapping from Win32 error to user-facing hint is testable.
+[[nodiscard]] bool IsPlacementAccessDenied(DWORD error);
 
 /// Decision for a single window, computed as a pure function so it can be tested without a
 /// desktop full of real windows.
@@ -189,7 +197,8 @@ enum class RestoreScope
     const Rect& currentWorkArea,
     const RECT& actualNormalRect,
     bool actualMaximized,
-    RestoreScope scope = RestoreScope::Exact);
+    RestoreScope scope = RestoreScope::Exact,
+    bool actualMinimized = false);
 
 /// Displays attached right now, with their virtual-desktop rectangles.
 [[nodiscard]] std::vector<MonitorSnapshot> CaptureMonitors();
@@ -210,6 +219,9 @@ enum class RestoreScope
 RestoreStats RestoreLayout(const Layout& layout, RestoreScope scope = RestoreScope::Exact);
 
 /// Applies one placement. Exposed for the restore loop and for manual "move this window" actions.
-bool ApplyPlacement(HWND window, const RECT& targetScreenRect, bool minimized, bool maximized);
+/// On failure, errorOut (when given) receives the Win32 error of the last attempt, so callers can
+/// tell a UIPI rejection (ERROR_ACCESS_DENIED) from an ordinary failure and word the hint honestly.
+bool ApplyPlacement(HWND window, const RECT& targetScreenRect, bool minimized, bool maximized,
+    DWORD* errorOut = nullptr);
 
 } // namespace wintools::core

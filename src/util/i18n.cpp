@@ -53,6 +53,7 @@ const std::unordered_map<std::wstring_view, std::wstring_view>& Table()
         { L"{} 个摆放失败", L"{} failed to place" },
         { L"{} 个显示器不在", L"{} displays offline" },
         { L"{} 个本来就在位", L"{} already in place" },
+        { L"{} 个程序以管理员运行，需以管理员身份启动 WinTools", L"{} program(s) run as administrator; start WinTools as administrator to place them" },
         { L"{} 个程序没运行", L"{} programs not running" },
         { L"{} 个窗口", L"{} windows" },
         { L"{} 台", L"{} displays" },
