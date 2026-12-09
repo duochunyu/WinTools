@@ -447,12 +447,16 @@ jobs:
 
           # Form-encoded, not JSON: the contents API reads content/sha/message/branch as form
           # fields and answers "content is missing, sha is missing, message is missing" to a JSON
-          # body. The sha is the concurrency check - a mismatch means somebody else wrote it.
+          # body. The content type has to be named explicitly - pwsh's Invoke-RestMethod does not
+          # add it for a hashtable body, and without it Gitee answers 406 "the requested
+          # content-type '' is not supported" (that is what failed run 48211039675). The sha is
+          # the concurrency check: a mismatch means somebody else wrote the file.
           $payload = @{
             content = $feedBase64
             sha     = $current.sha
             message = "Update feed for $tag"
             branch  = 'main'
           }
-          Invoke-RestMethod -Method Put -Uri "${giteeApi}?access_token=$env:GITEE_TOKEN" -Body $payload | Out-Null
+          Invoke-RestMethod -Method Put -Uri "${giteeApi}?access_token=$env:GITEE_TOKEN" -Body $payload `
+            -ContentType 'application/x-www-form-urlencoded' | Out-Null
           Write-Host 'Gitee feed updated'
