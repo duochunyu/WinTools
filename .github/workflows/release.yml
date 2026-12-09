@@ -429,10 +429,30 @@ jobs:
             Write-Host 'GITEE_TOKEN is unset - feed published to GitHub only'
             exit 0
           }
-          git remote add gitee "https://oauth2:$env:GITEE_TOKEN@gitee.com/YingKeWangLuo_admin/main.git"
-          # --force because the GitHub repository is authoritative and the mirror is a copy of it.
-          # The mirror can legitimately be ahead in one case: its feed is published by hand until
-          # GITEE_TOKEN exists as a secret (v0.3.2 was), which leaves a commit on the mirror that
-          # GitHub has never seen. Without --force every later release would be rejected as a
-          # non-fast-forward and the mirror would stop updating for good.
-          git push --force gitee HEAD:main
+
+          # The mirror's feed goes through the contents API, not a git push over HTTPS. The push
+          # needs a working credential format inside the remote URL, and when that fails the
+          # release and its assets are already up - so GitHub ends on the new bytes and the mirror
+          # on the old ones, which the updater then rejects as a hash mismatch. The API uses the
+          # same token the release step already proved.
+          $giteeApi = 'https://gitee.com/api/v5/repos/YingKeWangLuo_admin/main/contents/update.txt'
+          $feedBytes = [System.IO.File]::ReadAllBytes((Join-Path $env:RUNNER_TEMP 'update.txt'))
+          $feedBase64 = [Convert]::ToBase64String($feedBytes)
+          $current = Invoke-RestMethod -Uri "${giteeApi}?access_token=$env:GITEE_TOKEN"
+
+          if ($current.content -and [Convert]::ToBase64String([Convert]::FromBase64String($current.content)) -eq $feedBase64) {
+            Write-Host 'Gitee feed already current'
+            exit 0
+          }
+
+          # Form-encoded, not JSON: the contents API reads content/sha/message/branch as form
+          # fields and answers "content is missing, sha is missing, message is missing" to a JSON
+          # body. The sha is the concurrency check - a mismatch means somebody else wrote it.
+          $payload = @{
+            content = $feedBase64
+            sha     = $current.sha
+            message = "Update feed for $tag"
+            branch  = 'main'
+          }
+          Invoke-RestMethod -Method Put -Uri "${giteeApi}?access_token=$env:GITEE_TOKEN" -Body $payload | Out-Null
+          Write-Host 'Gitee feed updated'
