@@ -74,6 +74,10 @@ private:
     void OnDisplaysSettled(bool isRetry = false);
     void ShowTrayMenu();
 
+    /// Picks a region, lets the user annotate it, and reports where the picture went. Shared by
+    /// the tray command and the global shortcut so the two can never drift apart.
+    void RunScreenshot();
+
     /// Reads groups from disk, or migrates the pre-group format into them on first run.
     void LoadOrMigrateGroups();
 

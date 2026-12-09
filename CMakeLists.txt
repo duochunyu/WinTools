@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(WinTools
-    VERSION 0.3.4
+    VERSION 0.4.0
     DESCRIPTION "Multi-monitor utilities for Windows: spanning wallpaper, window layout, sticky notes"
     LANGUAGES CXX)
 
@@ -71,6 +71,7 @@ add_library(wintools_core STATIC
     src/core/wallpaper_store.cpp
     src/core/group.cpp
     src/core/hotkeys.cpp
+    src/core/annotation.cpp
     src/core/display_watcher.cpp
     src/core/lunar.cpp
     src/core/canvas.cpp
@@ -119,6 +120,7 @@ add_executable(WinTools WIN32
     src/app/service.cpp
     src/app/desktop_canvas.cpp
     src/app/capture.cpp
+    src/app/capture_editor.cpp
     src/app/note.cpp
     src/app/note_palette.cpp
     src/app/note_manager.cpp
@@ -134,6 +136,7 @@ target_include_directories(WinTools PRIVATE assets "${WINTOOLS_GENERATED_DIR}")
 target_link_libraries(WinTools PRIVATE
     wintools_core
     advapi32    # RegOpenKeyEx / RegSetValueEx for the autostart entry
+    comctl32    # the annotation editor's hover labels
     comdlg32    # ChooseColorW, the system picker behind the note palette's rows
     dwmapi      # rounded window corners on Windows 11
     gdiplus     # anti-aliased sticky-note chrome (icons, page-edge rule, save time)
@@ -153,6 +156,7 @@ add_executable(wintools_tests
     tests/wallpaper_store_test.cpp
     tests/group_test.cpp
     tests/hotkeys_test.cpp
+    tests/annotation_test.cpp
     tests/i18n_test.cpp
     tests/file_test.cpp
     tests/version_test.cpp

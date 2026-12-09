@@ -49,8 +49,7 @@ enum MenuId : UINT
     kMenuOpen = 1001,
     kMenuCapture,
     kMenuApply,
-    kMenuWallpaper,
-    kMenuRestoreWallpaper,
+    kMenuScreenshot,
     kMenuCanvas,
     kMenuNewNote,
     kMenuShowNotes,
@@ -488,27 +487,7 @@ LRESULT Service::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam)
                     return 0;
                 }
 
-                // Nothing to insert into, so the picture goes to the clipboard instead of a file:
-                // the user asked for a screenshot they can paste wherever they are, and a file in
-                // Pictures was both invisible and an unnecessary copy of something that is about to
-                // be pasted anyway. The balloon is the only feedback this path has - the panel's
-                // status line is not on screen when the panel is closed.
-                switch (CopyRegionToClipboard(m_instance))
-                {
-                    case CaptureResult::Cancelled:
-                        SetStatus(util::i18n::Cstr(L"截图已取消"), false);
-                        break;
-
-                    case CaptureResult::Copied:
-                        SetStatus(util::i18n::Cstr(L"截图完成，可粘贴"), false);
-                        m_tray.ShowInfo(util::i18n::Cstr(L"截图完成，可粘贴"),
-                            util::i18n::Cstr(L"按 Ctrl+V 粘贴到任意位置"));
-                        break;
-
-                    case CaptureResult::Failed:
-                        SetStatus(util::i18n::Cstr(L"截图失败，详见日志"), true);
-                        break;
-                }
+                RunScreenshot();
             }
             else if (id == static_cast<int>(core::HotkeyAction::CaptureLayout)
                 || id == static_cast<int>(core::HotkeyAction::ApplyLayout))
@@ -539,12 +518,8 @@ LRESULT Service::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam)
                     HandleAction(PanelRequest{ PanelAction::ApplyLayout });
                     return 0;
 
-                case kMenuWallpaper:
-                    HandleAction(PanelRequest{ PanelAction::PickWallpaper });
-                    return 0;
-
-                case kMenuRestoreWallpaper:
-                    HandleAction(PanelRequest{ PanelAction::RestoreWallpaper });
+                case kMenuScreenshot:
+                    RunScreenshot();
                     return 0;
 
                 case kMenuCanvas:
@@ -606,6 +581,44 @@ LRESULT Service::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam)
     return ::DefWindowProcW(m_window, message, wparam, lparam);
 }
 
+void Service::RunScreenshot()
+{
+    // Nothing to insert into, so the picture goes to the clipboard instead of a file: the user
+    // asked for a screenshot they can paste wherever they are. The editor offers a save button for
+    // the times they want a file after all, and it is the only path that asks.
+    const CaptureOutcome outcome = TakeScreenshot(m_instance);
+
+    switch (outcome.result)
+    {
+        case CaptureResult::Cancelled:
+            SetStatus(util::i18n::Cstr(L"截图已取消"), false);
+            break;
+
+        case CaptureResult::Copied:
+            SetStatus(util::i18n::Cstr(L"截图完成，可粘贴"), false);
+            // The balloon is the only feedback this path has: the panel's status line is not on
+            // screen when the panel is closed.
+            m_tray.ShowInfo(util::i18n::Cstr(L"截图完成，可粘贴"),
+                util::i18n::Cstr(L"按 Ctrl+V 粘贴到任意位置"));
+            break;
+
+        case CaptureResult::Saved:
+            SetStatus(util::i18n::Format(L"截图已保存到 {}", outcome.savedPath.filename().wstring()),
+                false);
+            break;
+
+        case CaptureResult::Failed:
+            SetStatus(util::i18n::Cstr(L"截图失败，详见日志"), true);
+            break;
+
+        case CaptureResult::Busy:
+            // A capture is already on screen. Starting a second one would nest two modal loops and
+            // leave the first window deaf, so the request is dropped rather than reported: the
+            // user is looking at the picker that already answered it.
+            break;
+    }
+}
+
 void Service::ShowTrayMenu()
 {
     const HMENU menu = ::CreatePopupMenu();
@@ -614,23 +627,45 @@ void Service::ShowTrayMenu()
         return;
     }
 
+    // A menu item's accelerator is the text after a tab: Windows draws it right-aligned in its own
+    // column. These bindings come from RegisterHotKey and are global rather than menu accelerators,
+    // so without this the combinations would exist but nothing on screen would ever mention them.
+    const auto item = [&menu](UINT id, std::wstring_view label, const core::Hotkey& hotkey)
+    {
+        std::wstring text{ util::i18n::Text(label) };
+        if (hotkey.Bound())
+        {
+            std::wstring combo = core::DescribeHotkey(hotkey);
+            for (std::size_t at = combo.find(L" + "); at != std::wstring::npos;
+                 at = combo.find(L" + ", at))
+            {
+                combo.replace(at, 3, L"+");
+            }
+
+            text.push_back(L'\t');
+            text += combo;
+        }
+
+        ::AppendMenuW(menu, MF_STRING, id, text.c_str());
+    };
+
     ::AppendMenuW(menu, MF_STRING, kMenuOpen, util::i18n::Cstr(L"面板"));
     ::SetMenuDefaultItem(menu, kMenuOpen, FALSE);
 
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(menu, MF_STRING, kMenuCapture, util::i18n::Cstr(L"刷新布局"));
-    ::AppendMenuW(menu, MF_STRING, kMenuApply, util::i18n::Cstr(L"恢复布局"));
+    item(kMenuCapture, L"刷新布局", m_settings.hotkeys.At(core::HotkeyAction::CaptureLayout));
+    item(kMenuApply, L"恢复布局", m_settings.hotkeys.At(core::HotkeyAction::ApplyLayout));
 
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(menu, MF_STRING, kMenuWallpaper, util::i18n::Cstr(L"更换壁纸"));
-    ::AppendMenuW(menu, MF_STRING, kMenuRestoreWallpaper, util::i18n::Cstr(L"还原壁纸"));
+    item(kMenuScreenshot, L"截图", m_settings.hotkeys.At(core::HotkeyAction::Capture));
+    item(kMenuNewNote, L"新建便签", m_settings.hotkeys.At(core::HotkeyAction::NewNote));
+    ::AppendMenuW(menu, MF_STRING, kMenuShowNotes, util::i18n::Cstr(L"显示所有便签"));
+
     if constexpr (kDesktopWidgetsEnabled)
     {
         ::AppendMenuW(menu, MF_STRING | (m_settings.canvasEnabled ? MF_CHECKED : 0), kMenuCanvas,
             util::i18n::Cstr(L"桌面日历"));
     }
-    ::AppendMenuW(menu, MF_STRING, kMenuNewNote, util::i18n::Cstr(L"新建便签"));
-    ::AppendMenuW(menu, MF_STRING, kMenuShowNotes, util::i18n::Cstr(L"显示所有便签"));
 
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     ::AppendMenuW(menu, MF_STRING, kMenuCheckUpdate,

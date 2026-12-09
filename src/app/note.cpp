@@ -16,6 +16,7 @@
 #include <gdiplus.h>
 
 #include "app/capture.h"
+#include "app/capture_editor.h"
 #include "core/note_store.h"
 #include "core/note_theme.h"
 #include "core/rtf.h"
@@ -1361,7 +1362,16 @@ void Note::TakeScreenshot()
     }
 
     CapturedImage image;
-    if (!PickRegion(m_instance, image))
+    if (!PickRegion(m_instance, image, kCaptureMaxWidth))
+    {
+        return;
+    }
+
+    // Same editor as the screenshot command. The note gets a shrunk copy - the picker already
+    // capped it - because a 4K grab would be tens of megabytes once it is hex-encoded into the
+    // note's RTF and rewritten on every autosave.
+    const AnnotatedCapture edited = AnnotateCapture(m_instance, image);
+    if (!edited.confirmed)
     {
         return;
     }
@@ -1372,7 +1382,7 @@ void Note::TakeScreenshot()
         ::SendMessageW(m_body, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&caret));
     }
 
-    InsertPicture(image.png, image.width, image.height);
+    InsertPicture(edited.image.png, edited.image.width, edited.image.height);
 }
 
 LRESULT CALLBACK Note::BodyProc(HWND body, UINT message, WPARAM wparam, LPARAM lparam)
