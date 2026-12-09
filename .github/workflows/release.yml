@@ -28,6 +28,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # The update feed's notes are read from the annotated tag's message, so the tag object
+          # has to be present. A depth-1 checkout of the tag's commit does not bring it.
+          fetch-tags: true
 
       # The tag is a trigger, not a version source. Refuse to build when it disagrees with
       # project(VERSION) in CMakeLists.txt: otherwise the exe would report a different version
@@ -219,6 +223,41 @@ jobs:
           $githubUrl = "https://github.com/duochunyu/WinTools/releases/download/$tag/WinTools.exe"
           $primary = $giteeUrl
           if ($env:GITEE_MIRROR -ne 'true') { $primary = $githubUrl }
+          # The notes are the release's own words, taken from the annotated tag message:
+          #
+          #   WinTools 0.3.5: 中文一句话说明
+          #   EN: one-line English summary
+          #
+          # Anything else in the message is ignored. The old hard-coded sentence was identical for
+          # every version and told the user nothing, which is why the panel's "update available"
+          # row never explained what changed.
+          # git writes the tag message as UTF-8; PowerShell decodes it with the console encoding,
+          # and a CP936 default turns every Chinese character into mojibake in the published feed.
+          $previousEncoding = [Console]::OutputEncoding
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $tagNotes = @(git tag -l --format='%(contents)' $tag) -join "`n"
+          [Console]::OutputEncoding = $previousEncoding
+          $noteLines = $tagNotes -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+          $notesZh = ''
+          $notesEn = ''
+          foreach ($line in $noteLines) {
+            if (-not $notesZh -and $line -notmatch '^EN:') {
+              $notesZh = $line -replace '^WinTools\s+[0-9.]+\s*:\s*', ''
+            }
+            elseif (-not $notesEn -and $line -match '^EN:\s*(.+)$') {
+              $notesEn = $matches[1]
+            }
+          }
+          # A lightweight tag has no message; fall back to what the old feed said rather than
+          # publishing an empty line the panel would draw as blank.
+          if (-not $notesZh) { $notesZh = '修复问题并改进稳定性，详情见 Release 页面。' }
+          if (-not $notesEn) { $notesEn = 'Bug fixes and stability improvements; see the release page for details.' }
+
+          # One line each: the feed parser reads key=value per line and the panel draws a fixed
+          # number of lines, so a multi-line note would either be truncated or break the record.
+          $notesZh = ($notesZh -replace '\s*\r?\n\s*', ' ')
+          $notesEn = ($notesEn -replace '\s*\r?\n\s*', ' ')
+
           $lines = @(
             'schema=1'
             "version=$version"
@@ -226,8 +265,8 @@ jobs:
             "sha256=${{ steps.meta.outputs.sha256 }}"
             "url=$primary"
             "urlGithub=$githubUrl"
-            'notes.zh=修复问题并改进稳定性，详情见 Release 页面。'
-            'notes.en=Bug fixes and stability improvements; see the release page for details.'
+            "notes.zh=$notesZh"
+            "notes.en=$notesEn"
           )
           # WriteAllText with an explicit "\n", not WriteAllLines: the latter uses
           # Environment.NewLine, which is CRLF on Windows, so the copy attached to the release and
