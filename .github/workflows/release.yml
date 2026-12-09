@@ -28,10 +28,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          # The update feed's notes are read from the annotated tag's message, so the tag object
-          # has to be present. A depth-1 checkout of the tag's commit does not bring it.
-          fetch-tags: true
 
       # The tag is a trigger, not a version source. Refuse to build when it disagrees with
       # project(VERSION) in CMakeLists.txt: otherwise the exe would report a different version
@@ -231,12 +227,26 @@ jobs:
           # Anything else in the message is ignored. The old hard-coded sentence was identical for
           # every version and told the user nothing, which is why the panel's "update available"
           # row never explained what changed.
-          # git writes the tag message as UTF-8; PowerShell decodes it with the console encoding,
-          # and a CP936 default turns every Chinese character into mojibake in the published feed.
-          $previousEncoding = [Console]::OutputEncoding
-          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-          $tagNotes = @(git tag -l --format='%(contents)' $tag) -join "`n"
-          [Console]::OutputEncoding = $previousEncoding
+          # The tag's message is the release's own words. It comes from the API rather than from
+          # `git tag`: the checkout is shallow and does not carry the annotated tag object, and
+          # asking checkout to fetch tags on a depth-1 clone makes the fetch itself fail. The API
+          # also hands back UTF-8, which avoids decoding git's output with the console code page
+          # (CP936 turned every Chinese character into mojibake).
+          $tagNotes = ''
+          $apiHeaders = @{
+            Authorization = "Bearer ${{ github.token }}"
+            'User-Agent'  = 'WinTools-release'
+          }
+          try {
+            $tagRef = Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/git/ref/tags/$tag" -Headers $apiHeaders
+            if ($tagRef.object.type -eq 'tag') {
+              $tagObject = Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/git/tags/$($tagRef.object.sha)" -Headers $apiHeaders
+              $tagNotes = $tagObject.message
+            }
+          }
+          catch {
+            Write-Host "tag message unavailable: $($_.Exception.Message)"
+          }
           $noteLines = $tagNotes -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }
           $notesZh = ''
           $notesEn = ''
