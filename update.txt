@@ -1,8 +1,8 @@
 schema=1
 version=0.3.4
 size=1300480
-sha256=da82f66c436c09bfdd441bd94153d449da3c0054065f89df1c15e7fa966c97d3
-url=https://github.com/duochunyu/WinTools/releases/download/v0.3.4/WinTools.exe
+sha256=d040278c4c90ac2c43540d302d068a4926149ef3b812aefdecf9ccf407eb38dc
+url=https://gitee.com/YingKeWangLuo_admin/main/releases/download/v0.3.4/WinTools.exe
 urlGithub=https://github.com/duochunyu/WinTools/releases/download/v0.3.4/WinTools.exe
 notes.zh=全屏窗口确认后退出全屏再恢复，最大化窗口按布局还原
 notes.en=App-fullscreen windows can be restored after confirmation; maximized windows return to their layout size.
