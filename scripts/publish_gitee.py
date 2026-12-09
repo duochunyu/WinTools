@@ -151,7 +151,50 @@ def ensure_release(tag, version, digest, github_url):
     return body["id"], True
 
 
-def update_feed(tag, version, size, digest):
+def fetch_text(url):
+    with GITHUB_OPENER.open(urllib.request.Request(url, headers={"Accept": "*/*"}), timeout=30) as response:
+        return response.read().decode("utf-8", "replace")
+
+
+def remote_notes(version):
+    """The notes the GitHub feed already carries for this version.
+
+    The release workflow takes them from the annotated tag message, so the mirror copies them
+    instead of keeping a second sentence that silently drifts from the original. raw.githubusercontent
+    is served through a cache, so a copy describing a different version is rejected rather than
+    copied - publishing yesterday's sentence for today's build would be worse than the fallback.
+    """
+    url = "https://raw.githubusercontent.com/%s/%s/main/update.txt" % (GIT_OWNER, GIT_REPO)
+    try:
+        text = fetch_text(url)
+    except Exception:
+        return None
+
+    lines = text.splitlines()
+    if ("version=" + version) not in lines:
+        return None
+
+    notes = {}
+    for line in lines:
+        for key in ("notes.zh", "notes.en"):
+            prefix = key + "="
+            if line.startswith(prefix):
+                notes[key] = line[len(prefix):]
+    return notes if "notes.zh" in notes and "notes.en" in notes else None
+
+
+def update_feed(tag, version, size, digest, overrides=None):
+    # Same words as the GitHub feed, unless the caller overrides them. Falling back to the old
+    # sentence only when the remote copy is unreachable or stale.
+    notes = dict(overrides or {})
+    if "notes.zh" not in notes or "notes.en" not in notes:
+        remote = remote_notes(version) or {
+            "notes.zh": "修复问题并改进稳定性，详情见 Release 页面。",
+            "notes.en": "Bug fixes and stability improvements; see the release page for details.",
+        }
+        for key, value in remote.items():
+            notes.setdefault(key, value)
+
     feed = "\n".join([
         "schema=1",
         "version=" + version,
@@ -159,8 +202,8 @@ def update_feed(tag, version, size, digest):
         "sha256=" + digest,
         "url=https://gitee.com/%s/%s/releases/download/%s/%s" % (MIRROR_OWNER, MIRROR_REPO, tag, ASSET_NAME),
         "urlGithub=https://github.com/%s/%s/releases/download/%s/%s" % (GIT_OWNER, GIT_REPO, tag, ASSET_NAME),
-        "notes.zh=修复问题并改进稳定性，详情见 Release 页面。",
-        "notes.en=Bug fixes and stability improvements; see the release page for details.",
+        "notes.zh=" + notes["notes.zh"],
+        "notes.en=" + notes["notes.en"],
     ]) + "\n"
 
     path = "/repos/%s/%s/contents/update.txt" % (MIRROR_OWNER, MIRROR_REPO)
@@ -192,6 +235,8 @@ def main():
     parser.add_argument("--skip-verify", action="store_true", help="跳过从 Gitee 回读校验")
     parser.add_argument("--skip-feed", action="store_true",
                         help="只发 release 和附件，不动镜像仓的 update.txt（补发旧版本时用）")
+    parser.add_argument("--notes-zh", help="覆盖 update.txt 的中文说明（默认取 GitHub feed）")
+    parser.add_argument("--notes-en", help="覆盖 update.txt 的英文说明（默认取 GitHub feed）")
     args = parser.parse_args()
 
     tag = args.tag
@@ -243,7 +288,12 @@ def main():
     if args.skip_feed:
         print("\n--skip-feed：镜像仓 update.txt 保持不动")
     else:
-        update_feed(tag, version, size, digest)
+        overrides = {}
+        if args.notes_zh:
+            overrides["notes.zh"] = args.notes_zh
+        if args.notes_en:
+            overrides["notes.en"] = args.notes_en
+        update_feed(tag, version, size, digest, overrides)
     print("\n完成。Gitee: https://gitee.com/%s/%s/releases/tag/%s" % (MIRROR_OWNER, MIRROR_REPO, tag))
 
 
