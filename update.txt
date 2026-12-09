@@ -1,8 +1,8 @@
 schema=1
-version=0.3.4
-size=1300480
-sha256=ddadfd09a3928536a7628c8c351465417b20acec9c68b83eb2e232452965dbb7
-url=https://gitee.com/YingKeWangLuo_admin/main/releases/download/v0.3.4/WinTools.exe
-urlGithub=https://github.com/duochunyu/WinTools/releases/download/v0.3.4/WinTools.exe
-notes.zh=全屏窗口确认后退出全屏再恢复，最大化窗口按布局还原
-notes.en=App-fullscreen windows can be restored after confirmation; maximized windows return to their layout size.
+version=0.4.0
+size=1348096
+sha256=1309d8ab1fe74300fe69950c3bdc20328c99004eaccc053da360e0070284148f
+url=https://gitee.com/YingKeWangLuo_admin/main/releases/download/v0.4.0/WinTools.exe
+urlGithub=https://github.com/duochunyu/WinTools/releases/download/v0.4.0/WinTools.exe
+notes.zh=优化截图功能：框选可调大小，可标注箭头/方框/文字/打码，托盘菜单显示快捷键
+notes.en=Better screenshots - resizable selection, arrows, shapes, text and redaction, plus shortcut hints in the tray menu
