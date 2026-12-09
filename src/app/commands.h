@@ -26,7 +26,10 @@ int RunWindows();
 int RunCapture();
 
 /// Puts the saved arrangement back.
-int RunApply();
+///
+/// exitFullscreen sends windows that are in an app's own full-screen mode their Full Screen toggle
+/// first. Off by default: the first run reports those windows instead of pressing keys unseen.
+int RunApply(bool exitFullscreen = false);
 
 /// Prints the saved arrangement without touching anything.
 int RunShow();

@@ -154,6 +154,91 @@ WINTOOLS_TEST(Homecoming_DoesNotUndoAUserMinimization)
     CHECK(!plan.move);
 }
 
+// The maximize twin of the case above, and the one users actually hit: the layout stored a normal
+// window, the user later maximized it, and the maximized frame reports rcNormalPosition - the very
+// rectangle the capture stored. Geometry alone therefore says "already in place" and 恢复 leaves it
+// full-screen, which reads as "the restore did nothing". The captured size must come back.
+WINTOOLS_TEST(Placement_MaximizedWindowIsRestoredToItsCapturedSize)
+{
+    const auto window = MakeWindow(100, 80, 900, 700);
+    const auto monitor = MakeMonitor(0, 0, 1920, 1080);
+
+    // Maximized: rcNormalPosition still reports the rectangle it was maximized from.
+    const PlacementPlan plan = PlanPlacement(window, monitor, monitor.rect, monitor.rect,
+        MakeRect(100, 80, 900, 700), true, RestoreScope::Exact);
+
+    CHECK(plan.move);
+    CHECK(!plan.maximized);
+    CHECK(!plan.minimized);
+    CHECK_EQ(plan.target.left, 100);
+    CHECK_EQ(plan.target.top, 80);
+    CHECK_EQ(plan.target.right - plan.target.left, 900);
+    CHECK_EQ(plan.target.bottom - plan.target.top, 700);
+}
+
+// Same principle as Homecoming_DoesNotUndoAUserMinimization: a monitor waking up is not a request
+// to un-maximize what the user maximized on its own display.
+WINTOOLS_TEST(Homecoming_DoesNotUndoAUserMaximization)
+{
+    const auto window = MakeWindow(100, 80, 900, 700);
+    const auto monitor = MakeMonitor(0, 0, 1920, 1080);
+
+    const PlacementPlan plan = PlanPlacement(window, monitor, monitor.rect, monitor.rect,
+        MakeRect(100, 80, 900, 700), true, RestoreScope::Homecoming);
+
+    CHECK(!plan.move);
+}
+
+// The third state a rectangle cannot describe: an app in its own full-screen mode. Every external
+// placement is overwritten by the app, so the plan has to say "this one needs its own toggle" and
+// let the caller ask the user. It still has to be marked as needing a move: leaving the window
+// full-screen is exactly what the user complained about.
+WINTOOLS_TEST(Placement_AppFullscreenWindowIsLeftForConfirmation)
+{
+    const auto window = MakeWindow(1200, 100, 800, 600);
+    const auto monitor = MakeMonitor(0, 0, 1920, 1200);
+    const RECT covering = MakeRect(0, 0, 1920, 1200);
+
+    const PlacementPlan plan = PlanPlacement(window, monitor, monitor.rect, monitor.rect, covering,
+        false, RestoreScope::Exact, false, true);
+
+    CHECK(plan.move);
+    CHECK(plan.needsFullscreenExit);
+    CHECK_EQ(plan.target.left, 1200);
+    CHECK_EQ(plan.target.right - plan.target.left, 800);
+}
+
+// An automatic restore after a display change must never press keys in another application, so it
+// leaves a full-screen window exactly where the user left it.
+WINTOOLS_TEST(Homecoming_LeavesAnAppFullscreenWindowAlone)
+{
+    const auto window = MakeWindow(1200, 100, 800, 600);
+    const auto monitor = MakeMonitor(0, 0, 1920, 1200);
+    const RECT covering = MakeRect(0, 0, 1920, 1200);
+
+    const PlacementPlan plan = PlanPlacement(window, monitor, monitor.rect, monitor.rect, covering,
+        false, RestoreScope::Homecoming, false, true);
+
+    CHECK(!plan.move);
+    CHECK(!plan.needsFullscreenExit);
+}
+
+// A layout captured while the window was full screen wants it full screen. There is nothing to ask
+// the user about, and re-placing would only make a full-screen window flicker.
+WINTOOLS_TEST(Placement_AppFullscreenLayoutIsKeptAsCaptured)
+{
+    auto window = MakeWindow(0, 0, 1920, 1200);
+    window.appFullscreen = true;
+    const auto monitor = MakeMonitor(0, 0, 1920, 1200);
+    const RECT covering = MakeRect(0, 0, 1920, 1200);
+
+    const PlacementPlan plan = PlanPlacement(window, monitor, monitor.rect, monitor.rect, covering,
+        false, RestoreScope::Exact, false, true);
+
+    CHECK(!plan.move);
+    CHECK(!plan.needsFullscreenExit);
+}
+
 // A window that a program resized itself must be restored to the captured size, not just moved.
 WINTOOLS_TEST(Placement_RestoresSizeNotOnlyPosition)
 {
@@ -206,6 +291,55 @@ WINTOOLS_TEST(WindowEnum_MinimizedWindowIsPresentEvenWithoutVisibleStyle)
     CHECK(!IsPresentOnScreen(false, true, false)); // style says hidden
     CHECK(IsPresentOnScreen(false, false, true));  // TdxW minimized
     CHECK(IsPresentOnScreen(true, true, true));    // normal minimized window
+}
+
+// A borderless window that covers its whole display is what an application does to itself in
+// full-screen mode - not a splash screen. It has to stay in the enumeration: it is a real window
+// on the taskbar, and dropping it makes a restore report "not running" for a window the user can
+// see and click. A borderless splash that does not cover the display is still left out.
+WINTOOLS_TEST(WindowEnum_BorderlessFullscreenIsNotASplash)
+{
+    using detail::LooksLikeAppFullscreen;
+
+    const RECT display{ 0, 0, 1920, 1200 };
+    const RECT covering{ 0, 0, 1920, 1200 };
+    const RECT overhanging{ -8, -8, 1928, 1208 };  // DWM shadow / app border
+    const RECT splash{ 660, 500, 1320, 700 };
+    const LONG_PTR borderless = 0x10000000;           // WS_VISIBLE only
+    const LONG_PTR framed = 0x10000000 | 0x00C00000 | 0x00040000;  // + caption + thick frame
+
+    CHECK(LooksLikeAppFullscreen(borderless, covering, display, false));
+    CHECK(LooksLikeAppFullscreen(borderless, overhanging, display, false));
+
+    // A framed window that happens to cover the display is a maximized one, not a full-screen one.
+    CHECK(!LooksLikeAppFullscreen(framed, covering, display, false));
+
+    // Maximized is a separate state, already handled by the maximized comparison.
+    CHECK(!LooksLikeAppFullscreen(borderless, covering, display, true));
+
+    // A splash screen covers a fraction of the display and is not full screen.
+    CHECK(!LooksLikeAppFullscreen(borderless, splash, display, false));
+}
+
+// Geometry alone is not enough to decide that WinTools may press F11 in somebody else's window.
+// Browsers and Electron shells toggle full screen with F11; a game or a video player does something
+// else with that key entirely, so their class must keep them out of the layout.
+WINTOOLS_TEST(WindowEnum_OnlyKnownClassesAreTreatedAsAppFullscreen)
+{
+    using detail::IsFullscreenToggleClass;
+
+    CHECK(IsFullscreenToggleClass(L"Chrome_WidgetWin_1"));
+    CHECK(IsFullscreenToggleClass(L"Chrome_WidgetWin_0"));
+    CHECK(IsFullscreenToggleClass(L"MozillaWindowClass"));
+
+    // Class names come back from Win32 case-insensitively.
+    CHECK(IsFullscreenToggleClass(L"chrome_widgetwin_1"));
+
+    CHECK(!IsFullscreenToggleClass(L"UnityWndClass"));       // games
+    CHECK(!IsFullscreenToggleClass(L"PotPlayer64"));
+    CHECK(!IsFullscreenToggleClass(L"Win32VLC"));
+    CHECK(!IsFullscreenToggleClass(L""));
+    CHECK(!IsFullscreenToggleClass(L"Chrome_WidgetWin_1 "));  // no trimming
 }
 
 // --- Dock modes -----------------------------------------------------------------------------

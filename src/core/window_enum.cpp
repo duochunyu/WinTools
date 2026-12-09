@@ -19,6 +19,23 @@ bool HasStyle(LONG_PTR style, LONG_PTR flag)
     return (style & flag) != 0;
 }
 
+/// Window classes whose own full-screen mode is a single F11 toggle.
+///
+/// Short and explicit on purpose. A window that covers its display without a frame is just as
+/// often a game or a video player, and those must not be touched: the only way to take an app out
+/// of full screen is to send it F11, which inside a game or a player is a command that belongs to
+/// that program, not to the window manager. Anyone whose class is not listed keeps the old
+/// "borderless means splash" treatment and never enters a layout.
+///
+/// Chrome_WidgetWin covers Chrome, Edge, Brave, Opera and every Electron shell (VS Code, Slack,
+/// Discord, Teams, WorkBuddy); MozillaWindowClass covers Firefox. All of them toggle full screen
+/// with F11 and nothing else.
+constexpr std::wstring_view kFullscreenToggleClasses[] = {
+    L"Chrome_WidgetWin_0",
+    L"Chrome_WidgetWin_1",
+    L"MozillaWindowClass",
+};
+
 /// Popups that carry a caption or a min/max box are real windows (Calculator, Telegram); popups
 /// without either are menus, tooltips and the shell's own flyouts.
 bool IsMenuLikePopup(HWND window)
@@ -128,7 +145,119 @@ bool IsPresentOnScreen(bool hasVisibleStyle, bool isWindowVisible, bool minimize
 {
     return minimized || (hasVisibleStyle && isWindowVisible);
 }
+
+bool LooksLikeAppFullscreen(
+    LONG_PTR style, const RECT& rect, const RECT& monitorRect, bool maximized)
+{
+    // A maximized window is a different state: it keeps its frame and reports its restore-down
+    // rectangle, and it is handled by the maximized comparison in the placement planner. Only the
+    // borderless kind is what an application calls "full screen".
+    if (maximized)
+    {
+        return false;
+    }
+
+    if ((style & (WS_CAPTION | WS_THICKFRAME)) != 0)
+    {
+        return false;
+    }
+
+    // A frame that overhangs the display by a few pixels is normal (DWM shadows, apps that size to
+    // the monitor plus their invisible border), so the test is coverage rather than equality.
+    constexpr long kSlop = 8;
+
+    return rect.left <= monitorRect.left + kSlop && rect.top <= monitorRect.top + kSlop
+        && rect.right >= monitorRect.right - kSlop && rect.bottom >= monitorRect.bottom - kSlop;
+}
+
+bool IsFullscreenToggleClass(std::wstring_view windowClass)
+{
+    if (windowClass.empty())
+    {
+        return false;
+    }
+
+    for (const std::wstring_view known : kFullscreenToggleClasses)
+    {
+        // Class names are case-insensitive, and CompareStringOrdinal needs no terminator, so a
+        // view straight out of GetClassNameW can be compared without copying it.
+        if (::CompareStringOrdinal(windowClass.data(), static_cast<int>(windowClass.size()),
+                known.data(), static_cast<int>(known.size()), TRUE) == CSTR_EQUAL)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
 } // namespace detail
+
+bool IsAppFullscreenWindow(HWND window)
+{
+    if (window == nullptr || !::IsWindow(window))
+    {
+        return false;
+    }
+
+    // The class decides whether this window may ever be touched at all; geometry only says that
+    // it happens to be covering a display right now.
+    wchar_t className[256]{};
+    const int classLength = ::GetClassNameW(window, className, static_cast<int>(std::size(className)));
+    if (classLength <= 0
+        || !detail::IsFullscreenToggleClass(std::wstring_view{ className, static_cast<size_t>(classLength) }))
+    {
+        return false;
+    }
+
+    const LONG_PTR style = ::GetWindowLongPtrW(window, GWL_STYLE);
+    if ((style & (WS_CAPTION | WS_THICKFRAME)) != 0)
+    {
+        return false;
+    }
+
+    const bool maximized = ::IsZoomed(window) != 0;
+    if (maximized)
+    {
+        return false;
+    }
+
+    const HMONITOR monitor = ::MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (monitor == nullptr || !::GetMonitorInfoW(monitor, &info))
+    {
+        return false;
+    }
+
+    RECT rect{};
+    if (::IsIconic(window))
+    {
+        // An iconic window's GetWindowRect is its taskbar icon at (-32000,-32000). The frame it
+        // would come back to is rcNormalPosition, in work-area coordinates - and for a window that
+        // was in full screen when it was minimized, that rectangle is still the full one.
+        WINDOWPLACEMENT placement{};
+        placement.length = sizeof(placement);
+        if (!::GetWindowPlacement(window, &placement))
+        {
+            return false;
+        }
+
+        rect = placement.rcNormalPosition;
+
+        const long offsetX = info.rcWork.left - info.rcMonitor.left;
+        const long offsetY = info.rcWork.top - info.rcMonitor.top;
+        rect.left += offsetX;
+        rect.right += offsetX;
+        rect.top += offsetY;
+        rect.bottom += offsetY;
+    }
+    else if (!::GetWindowRect(window, &rect))
+    {
+        return false;
+    }
+
+    return detail::LooksLikeAppFullscreen(style, rect, info.rcMonitor, maximized);
+}
 
 std::wstring GetProcessPathForWindow(HWND window)
 {
@@ -287,7 +416,7 @@ bool ShouldManageWindow(HWND window)
         return false;
     }
 
-    if (HasStyle(exStyle, WS_EX_TOOLWINDOW))
+    if (HasStyle(exStyle, WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE))
     {
         return false;
     }
@@ -326,11 +455,13 @@ bool ShouldManageWindow(HWND window)
         return false;
     }
 
-    // A window with no thick frame is normally a splash screen or an overlay. Steam games are the
-    // documented exception in the original implementation, but this build has no Steam awareness,
-    // so a full-screen borderless window is left out rather than guessed at.
+    // A window with no thick frame is normally a splash screen or an overlay - except when it is a
+    // browser or Electron shell sitting in its own full-screen mode. That one is a real window on
+    // the taskbar and must stay: dropping it makes a restore report "not running" for a window the
+    // user can see and click. Games and players are borderless too, but their class is not on the
+    // whitelist, so they keep falling through to "not ours".
     const LONG_PTR frameStyle = style & (WS_CAPTION | WS_THICKFRAME);
-    if (frameStyle == 0)
+    if (frameStyle == 0 && !IsAppFullscreenWindow(window))
     {
         return false;
     }
@@ -378,6 +509,7 @@ std::vector<WindowEntry> EnumerateWindows()
             entry.minimized = IsWindowMinimized(window);
             entry.maximized = IsWindowMaximized(window);
             entry.rect = CapturedRectToScreen(window, entry.minimized, entry.maximized);
+            entry.appFullscreen = IsAppFullscreenWindow(window);
 
             out->push_back(std::move(entry));
             return TRUE;

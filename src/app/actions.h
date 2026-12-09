@@ -67,8 +67,12 @@ ActionResult CaptureCurrentLayout(int& windowCount, int& monitorCount);
 /// Puts the saved layout back. stats is filled in even when the action fails part-way through.
 /// defaultScope is Exact for the buttons and the command line, Homecoming for the automatic
 /// restore that runs when displays settle - see core::RestoreScope.
+///
+/// exitFullscreen is false on the first attempt: windows in an app's own full-screen mode are
+/// counted in stats.skippedFullscreenPending and reported back so the user can confirm. Passing
+/// true sends those windows their full-screen toggle and places them.
 ActionResult RestoreSavedLayout(core::RestoreStats& stats,
-    core::RestoreScope scope = core::RestoreScope::Exact);
+    core::RestoreScope scope = core::RestoreScope::Exact, bool exitFullscreen = false);
 
 /// What the panel needs to describe the saved layout without walking every window.
 struct LayoutSummary

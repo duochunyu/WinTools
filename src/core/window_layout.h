@@ -94,6 +94,13 @@ struct WindowSnapshot
     bool minimized{};
     bool maximized{};
 
+    /// The window was in an application's own full-screen mode when it was captured.
+    ///
+    /// Recorded so a restore can tell "the layout wants it full screen" from "the layout wants a
+    /// normal window that happens to be full screen right now". Only the second case needs the
+    /// app's own full-screen toggle.
+    bool appFullscreen{};
+
     /// False when the user unticked this window in the panel.
     ///
     /// The row stays in the file rather than being deleted, because deleting it would make the
@@ -129,6 +136,13 @@ struct RestoreStats
     /// elevated rather than a generic "placement failed".
     int accessDenied{};
 
+    /// The layout wants an ordinary window but the window is in its app's full-screen mode.
+    ///
+    /// Nothing outside the app can take it out of that mode: Chromium and friends rewrite their
+    /// bounds back to the display after any SetWindowPlacement. Such a window is left untouched
+    /// and counted here, so the caller can ask the user before sending the app its own toggle.
+    int skippedFullscreenPending{};
+
     [[nodiscard]] bool IsClean() const
     {
         return failed == 0;
@@ -155,6 +169,11 @@ struct PlacementPlan
     /// that happened to be restored when the layout was taken).
     bool minimized{};
     bool maximized{};
+
+    /// The window is in its app's full-screen mode and the layout does not want that. Placing it
+    /// only works after the app's own toggle has taken it out, which needs the user's consent -
+    /// a key injected into someone else's window is not something to do silently.
+    bool needsFullscreenExit{};
 };
 
 /// Windows move by whole pixels; a couple of pixels of drift is not worth another placement call
@@ -190,6 +209,11 @@ enum class RestoreScope
 /// window's normal rectangle is its restore-down rectangle, not the area it covers: without it a
 /// docked-and-maximized window would look "misplaced" on every display change and be re-placed
 /// every time, which flickers.
+///
+/// actualAppFullscreen is the same kind of fact for the other state a window can be in without its
+/// rectangle saying so: a full-screen app reports the display as its rectangle and ignores
+/// placement entirely, so the plan can only flag it - needsFullscreenExit - and let the caller ask
+/// the user whether to send the app its own toggle.
 [[nodiscard]] PlacementPlan PlanPlacement(
     const WindowSnapshot& window,
     const MonitorSnapshot& savedMonitor,
@@ -198,7 +222,8 @@ enum class RestoreScope
     const RECT& actualNormalRect,
     bool actualMaximized,
     RestoreScope scope = RestoreScope::Exact,
-    bool actualMinimized = false);
+    bool actualMinimized = false,
+    bool actualAppFullscreen = false);
 
 /// Displays attached right now, with their virtual-desktop rectangles.
 [[nodiscard]] std::vector<MonitorSnapshot> CaptureMonitors();
@@ -216,7 +241,23 @@ enum class RestoreScope
 ///
 /// Windows whose display is missing are left exactly where they are. Displays come back one at a
 /// time, and the windows that are already home must not be disturbed by the ones that are not.
-RestoreStats RestoreLayout(const Layout& layout, RestoreScope scope = RestoreScope::Exact);
+///
+/// exitFullscreen is false for every automatic path and for the first press of a restore button:
+/// windows in an app's own full-screen mode are counted in RestoreStats::skippedFullscreenPending
+/// and left alone. When the user has confirmed, the caller passes true and those windows are taken
+/// out of full screen through ExitAppFullscreen before being placed.
+RestoreStats RestoreLayout(
+    const Layout& layout, RestoreScope scope = RestoreScope::Exact, bool exitFullscreen = false);
+
+/// Takes one window out of an application's own full-screen mode by sending that window one
+/// full-screen toggle (F11), after bringing it to the foreground and giving the focus back.
+///
+/// There is no API for this. Full screen is what the app did to its own window, and every external
+/// attempt to move the window is overwritten by the app - SetWindowPlacement even reports success.
+/// The toggle is therefore the only lever, and it is a real key press: the app has to be focused
+/// for the input queue to deliver it. Returns true only when the key was injected; whether the app
+/// left full screen is the caller's check.
+bool ExitAppFullscreen(HWND window);
 
 /// Applies one placement. Exposed for the restore loop and for manual "move this window" actions.
 /// On failure, errorOut (when given) receives the Win32 error of the last attempt, so callers can

@@ -89,6 +89,7 @@ add_library(wintools_core STATIC
     src/platform/win/hash.cpp
     src/platform/win/com.cpp
     src/platform/win/wic.cpp
+    src/platform/win/input.cpp
     src/util/i18n.cpp
     src/util/log.cpp
     src/util/file.cpp

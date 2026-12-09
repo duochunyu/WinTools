@@ -93,7 +93,23 @@ ParseResult ParseCommandLine(int argc, wchar_t** argv)
 
     if (first == L"apply")
     {
-        return ParseResult{ Options{ Command::Apply }, {} };
+        Options options;
+        options.command = Command::Apply;
+
+        for (int index = 2; index < argc; ++index)
+        {
+            const std::wstring_view argument = argv[index];
+
+            if (argument == L"--fullscreen-exit")
+            {
+                options.exitFullscreen = true;
+                continue;
+            }
+
+            return ParseResult{ std::nullopt, L"unknown option: " + std::wstring{ argument } };
+        }
+
+        return ParseResult{ options, {} };
     }
 
     if (first == L"show")
@@ -159,6 +175,7 @@ void PrintUsage()
     LogInfo(L"  WinTools.exe capture                      把当前所有窗口位置存成一份布局");
     LogInfo(L"  WinTools.exe show                         查看已保存的布局");
     LogInfo(L"  WinTools.exe apply                        把窗口按保存的布局摆回去");
+    LogInfo(L"  WinTools.exe apply --fullscreen-exit      让应用内全屏的窗口先退出全屏再摆");
     LogInfo(L"");
     LogInfo(L"  不带参数启动则常驻托盘并打开设置面板；--tray 只进托盘，不弹面板（开机启动用）。");
     LogInfo(L"");
@@ -167,6 +184,8 @@ void PrintUsage()
     LogInfo(L"  并把壁纸位置模式设为“居中”（切片尺寸已等于显示器分辨率，任何缩放都会二次重采样）。");
     LogInfo(L"  apply 只移动当前已经在运行的窗口，不启动任何程序；某台显示器不在线时，");
     LogInfo(L"  属于它的窗口保持原位，等那台显示器回来再摆。");
+    LogInfo(L"  应用自己进入的全屏窗口（浏览器按 F11）无法从外部摆放，apply 会先跳过并列出来；");
+    LogInfo(L"  加 --fullscreen-exit 才会向它发送一次 F11 让它退出全屏，然后照布局摆。");
 }
 
 } // namespace wintools::app

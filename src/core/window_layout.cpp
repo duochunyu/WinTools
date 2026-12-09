@@ -9,6 +9,7 @@
 #include "util/i18n.h"
 #include "util/log.h"
 #include "core/window_enum.h"
+#include "platform/win/input.h"
 
 namespace wintools::core
 {
@@ -355,7 +356,8 @@ PlacementPlan PlanPlacement(
     const RECT& actualNormalRect,
     bool actualMaximized,
     RestoreScope scope,
-    bool actualMinimized)
+    bool actualMinimized,
+    bool actualAppFullscreen)
 {
     PlacementPlan plan;
 
@@ -425,6 +427,43 @@ PlacementPlan PlanPlacement(
     if (actualMinimized && scope == RestoreScope::Exact)
     {
         inPlace = false;
+    }
+
+    // The same blind spot exists for maximize, and here it is the normal case rather than the edge:
+    // a maximized window reports rcNormalPosition - the rectangle it was maximized *from* - and
+    // that is precisely the rectangle the capture stored when the layout was taken. So the
+    // comparison above finds every maximized window "already in place", the restore touches
+    // nothing, and the window stays full-screen while the user asked for the captured size back.
+    // Maximized is a state, not a rectangle, so it is compared as one.
+    if (!plan.maximized && actualMaximized)
+    {
+        // Exact is the panel's restore button: the layout is what was asked for, so the maximize is
+        // undone. Homecoming follows the same principle as for minimize - a window the user
+        // maximized on its own display is their arrangement - but a window maximized on some other
+        // display has to come home, and it cannot do that while it covers the wrong screen.
+        if (scope == RestoreScope::Exact || !CentreIsInside(actualNormalRect, currentWorkArea))
+        {
+            inPlace = false;
+        }
+    }
+
+    // Full screen is the third state a rectangle cannot describe. The app reports its display as
+    // the rectangle and rewrites it after every placement, so no external call moves it - the only
+    // lever is the app's own toggle, which means a key press into somebody else's window. That is
+    // not something an automatic path may do, so the plan only flags it and lets the caller ask.
+    if (actualAppFullscreen && !window.appFullscreen)
+    {
+        if (scope == RestoreScope::Exact)
+        {
+            plan.needsFullscreenExit = true;
+            inPlace = false;
+        }
+        else
+        {
+            // Homecoming must not press keys on its own; leave the window as the user left it.
+            plan.move = false;
+            return plan;
+        }
     }
 
     plan.move = !inPlace;
@@ -502,6 +541,7 @@ Layout CaptureLayout()
         snapshot.rect = FromRect(entry.rect);
         snapshot.minimized = entry.minimized;
         snapshot.maximized = entry.maximized;
+        snapshot.appFullscreen = entry.appFullscreen;
 
         // What the window *is* on its display, read the same way the restore path will reason
         // about it later. Maximized has to be asked first: a maximized window reports its
@@ -549,7 +589,42 @@ bool ApplyPlacement(
     return false;
 }
 
-RestoreStats RestoreLayout(const Layout& layout, RestoreScope scope)
+bool ExitAppFullscreen(HWND window)
+{
+    if (window == nullptr || !::IsWindow(window))
+    {
+        return false;
+    }
+
+    if (!IsAppFullscreenWindow(window))
+    {
+        return true;
+    }
+
+    if (!platform::win::TapKeyWhileFocused(window, VK_F11))
+    {
+        util::LogWarn(L"could not inject the full-screen toggle into {:#x}",
+            reinterpret_cast<uintptr_t>(window));
+        return false;
+    }
+
+    // The app handles the key on its own message loop and then resizes itself; the only question
+    // worth asking is whether it left full screen, so poll that instead of sleeping a fixed time.
+    for (int attempt = 0; attempt < 25; ++attempt)
+    {
+        ::Sleep(40);
+        if (!IsAppFullscreenWindow(window))
+        {
+            return true;
+        }
+    }
+
+    util::LogWarn(L"window {:#x} did not leave full screen after the toggle",
+        reinterpret_cast<uintptr_t>(window));
+    return false;
+}
+
+RestoreStats RestoreLayout(const Layout& layout, RestoreScope scope, bool exitFullscreen)
 {
     RestoreStats stats;
 
@@ -667,7 +742,28 @@ RestoreStats RestoreLayout(const Layout& layout, RestoreScope scope)
 
         const PlacementPlan plan = PlanPlacement(*snapshot, savedMonitor->second,
             currentMonitor->second.rect, currentMonitor->second.workArea, windows[index].rect,
-            windows[index].maximized, scope, windows[index].minimized);
+            windows[index].maximized, scope, windows[index].minimized,
+            windows[index].appFullscreen);
+
+        if (plan.needsFullscreenExit)
+        {
+            // Left alone unless the user has already agreed: taking a window out of full screen
+            // means pressing a key in another application, which must never happen silently.
+            if (!exitFullscreen)
+            {
+                util::LogInfo(L"{} is in full screen; leaving it for the user to confirm",
+                    windows[index].appName);
+                ++stats.skippedFullscreenPending;
+                continue;
+            }
+
+            if (!ExitAppFullscreen(windows[index].handle))
+            {
+                util::LogWarn(L"could not take {} out of full screen", windows[index].appName);
+                ++stats.failed;
+                continue;
+            }
+        }
 
         if (!plan.move)
         {
@@ -701,12 +797,14 @@ RestoreStats RestoreLayout(const Layout& layout, RestoreScope scope)
 
     util::LogInfo(
         L"restore finished: {} moved, {} already in place, {} skipped (display missing), "
-        L"{} skipped (unticked), {} not running, {} failed",
+        L"{} skipped (unticked), {} not running, {} waiting for full-screen confirmation, "
+        L"{} failed",
         stats.moved,
         stats.alreadyInPlace,
         stats.skippedMissingMonitor,
         stats.skippedDisabled,
         stats.missingWindow,
+        stats.skippedFullscreenPending,
         stats.failed);
 
     return stats;

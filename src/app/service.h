@@ -2,6 +2,7 @@
 
 #include <Windows.h>
 
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -139,6 +140,14 @@ private:
     bool m_busy{};
     std::wstring m_busyLabel;
     bool m_clearDirtyOnSuccess{};
+
+    /// Second-press confirmation for windows in an app's own full-screen mode.
+    ///
+    /// The first press reports how many windows are in that state and what a second press will do;
+    /// a press within the window below is taken as the yes. The timestamp is what keeps an
+    /// unrelated restore minutes later from inheriting an answer the user never gave.
+    int m_fullscreenPending{};
+    std::chrono::steady_clock::time_point m_fullscreenHintAt{};
 
     struct WorkResult
     {

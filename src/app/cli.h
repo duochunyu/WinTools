@@ -34,6 +34,11 @@ struct Options
     /// Only meaningful for Tray: whether to put the panel on screen at startup. The autostart
     /// entry passes --tray so a login launch stays in the background.
     bool showPanel{ true };
+
+    /// --fullscreen-exit for apply: send windows in an app's own full-screen mode their Full Screen
+    /// toggle before placing them. Off by default because it presses a key in another application,
+    /// which the caller is expected to have asked the user about.
+    bool exitFullscreen{};
 };
 
 struct ParseResult

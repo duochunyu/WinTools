@@ -1165,9 +1165,31 @@ void Service::HandleAction(const PanelRequest& request)
         case PanelAction::ApplyLayout:
         {
             const WaitCursor busy;
+
+            // A second press that follows the full-screen hint is the user's yes. Windows in an
+            // app's own full-screen mode cannot be placed from outside, and the only lever is a
+            // key press into that app - so the first press only reports them.
+            const auto now = std::chrono::steady_clock::now();
+            const bool confirmed = m_fullscreenPending > 0
+                && now - m_fullscreenHintAt <= std::chrono::seconds(20);
+
             core::RestoreStats stats{};
-            const ActionResult result = RestoreSavedLayout(stats);
-            SetStatus(result.message, !result.ok);
+            const ActionResult result =
+                RestoreSavedLayout(stats, core::RestoreScope::Exact, confirmed);
+
+            if (stats.skippedFullscreenPending > 0)
+            {
+                m_fullscreenPending = stats.skippedFullscreenPending;
+                m_fullscreenHintAt = now;
+            }
+            else
+            {
+                m_fullscreenPending = 0;
+            }
+
+            // Waiting for a second press is not a failure - the status line already says what to
+            // do next, so red would be the wrong colour for it.
+            SetStatus(result.message, !result.ok && stats.skippedFullscreenPending == 0);
             return;
         }
 

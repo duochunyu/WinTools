@@ -121,6 +121,10 @@ bool SaveLayout(const Layout& layout, const std::filesystem::path& file)
         {
             flags += L'x';
         }
+        if (window.appFullscreen)
+        {
+            flags += L'f';
+        }
         if (!window.enabled)
         {
             flags += L'-';
@@ -245,6 +249,7 @@ std::optional<Layout> LoadLayout(const std::filesystem::path& file)
             const std::wstring& flags = parts[5];
             window.minimized = flags.find(L'm') != std::wstring::npos;
             window.maximized = flags.find(L'x') != std::wstring::npos;
+            window.appFullscreen = flags.find(L'f') != std::wstring::npos;
             window.enabled = flags.find(L'-') == std::wstring::npos;
 
             if (version >= 2)

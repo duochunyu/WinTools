@@ -524,7 +524,8 @@ ActionResult CaptureCurrentLayout(int& windowCount, int& monitorCount)
     return result;
 }
 
-ActionResult RestoreSavedLayout(core::RestoreStats& stats, core::RestoreScope scope)
+ActionResult RestoreSavedLayout(core::RestoreStats& stats, core::RestoreScope scope,
+    bool exitFullscreen)
 {
     ActionResult result;
     stats = {};
@@ -537,7 +538,7 @@ ActionResult RestoreSavedLayout(core::RestoreStats& stats, core::RestoreScope sc
         result.message = util::i18n::Text(L"还没有保存");        return result;
     }
 
-    stats = core::RestoreLayout(*layout, scope);
+    stats = core::RestoreLayout(*layout, scope, exitFullscreen);
 
     result.ok = stats.failed == 0 && (stats.moved + stats.alreadyInPlace > 0);
 
@@ -547,6 +548,13 @@ ActionResult RestoreSavedLayout(core::RestoreStats& stats, core::RestoreScope sc
     if (stats.moved > 0)
     {
         message = util::i18n::Format(L"已摆好 {} 个窗口", stats.moved);
+    }
+    else if (stats.skippedFullscreenPending > 0)
+    {
+        // Nothing else happened because the only thing in the way needs consent; saying "程序都
+        // 没有在运行" here would be a lie the user cannot act on.
+        message = util::i18n::Format(
+            L"{} 个窗口处于应用内全屏，再点一次「恢复」让它们退出全屏", stats.skippedFullscreenPending);
     }
     else if (stats.alreadyInPlace > 0)
     {
@@ -577,6 +585,11 @@ ActionResult RestoreSavedLayout(core::RestoreStats& stats, core::RestoreScope sc
     if (stats.skippedDisabled > 0)
     {
         notes.push_back(util::i18n::Format(L"{} 个已取消勾选", stats.skippedDisabled));
+    }
+    if (stats.skippedFullscreenPending > 0 && stats.moved > 0)
+    {
+        notes.push_back(util::i18n::Format(
+            L"{} 个处于应用内全屏，再点一次「恢复」处理", stats.skippedFullscreenPending));
     }
     if (stats.accessDenied > 0)
     {

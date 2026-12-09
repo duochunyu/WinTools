@@ -3,6 +3,7 @@
 #include <Windows.h>
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace wintools::core
@@ -35,7 +36,34 @@ struct WindowEntry
     RECT rect{};
     bool minimized{};
     bool maximized{};
+
+    /// True when the window is in an application's own full-screen mode.
+    ///
+    /// Such a window is borderless and covers its whole display. It must stay in the enumeration:
+    /// it is a real window on the taskbar, and dropping it makes a restore report "not running"
+    /// and never touch it. What it cannot do is be *placed* from outside - the app rewrites its
+    /// bounds back to the display - so callers have to ask the user before sending its own
+    /// full-screen toggle (see PlacementPlan::needsFullscreenExit).
+    bool appFullscreen{};
 };
+
+/// True when the window is a top-level window in an application's own full-screen mode.
+///
+/// The test is "borderless, covers its display, and belongs to a class whose full-screen mode is
+/// toggled by F11". Nothing in Windows records full screen as a window state - it is what the app
+/// does to its own window - so it has to be inferred from what the app leaves behind: the caption
+/// and sizing frame are gone, and the frame covers the monitor rather than the work area.
+///
+/// The class whitelist matters as much as the geometry. The broader rule "any borderless window
+/// covering a display" also catches full-screen games and video players, and those deliberately
+/// stay out: WinTools only takes a window out of full screen by sending F11, and in a game that
+/// key is a command of the game's own. An unnamed class keeps the old behaviour and is dropped as
+/// a splash screen, so it never enters a layout at all.
+///
+/// A minimized full-screen window still answers yes: its style keeps losing the frame, and its
+/// restore-down rectangle is the full-screen one, which is exactly the case a user produces by
+/// pressing F11 and then minimizing.
+[[nodiscard]] bool IsAppFullscreenWindow(HWND window);
 
 /// Every top-level, user-facing window of every other process, in z-order.
 ///
@@ -54,6 +82,22 @@ namespace detail
 /// Pure form of the visibility test inside ShouldManageWindow, so the minimized-but-hidden case
 /// can be covered without a desktop full of real windows.
 [[nodiscard]] bool IsPresentOnScreen(bool hasVisibleStyle, bool isWindowVisible, bool minimized);
+
+/// Pure form of the full-screen test, split out so the borderless-splash and borderless-full-screen
+/// cases can be told apart in a test rather than on a live desktop.
+///
+/// rect is the window's frame in screen coordinates - for a minimized window, its restore-down
+/// rectangle, because GetWindowRect reports the icon position instead.
+[[nodiscard]] bool LooksLikeAppFullscreen(
+    LONG_PTR style, const RECT& rect, const RECT& monitorRect, bool maximized);
+
+/// True when the window class belongs to an application whose full-screen mode is an F11 toggle.
+///
+/// Split out because it is the one part of the full-screen test that decides whether WinTools may
+/// press a key in somebody else's window at all, and it has to be reviewable on its own. Browsers
+/// and Electron shells share Chrome_WidgetWin; Firefox uses MozillaWindowClass. Everything else -
+/// games, players, emulators - is deliberately not on the list.
+[[nodiscard]] bool IsFullscreenToggleClass(std::wstring_view windowClass);
 } // namespace detail
 
 /// Full exe path of the process that owns the window, or empty when it cannot be read.

@@ -238,12 +238,20 @@ int RunCapture()
     return result.ok ? kSuccess : kRuntimeFailure;
 }
 
-int RunApply()
+int RunApply(bool exitFullscreen)
 {
     core::RestoreStats stats{};
-    const ActionResult result = RestoreSavedLayout(stats);
+    const ActionResult result = RestoreSavedLayout(stats, core::RestoreScope::Exact, exitFullscreen);
 
     LogInfo(L"{}", util::i18n::Text(result.message));
+
+    if (stats.skippedFullscreenPending > 0 && !exitFullscreen)
+    {
+        LogInfo(L"{}", util::i18n::Format(
+            L"{} 个窗口处于应用内全屏，加 --fullscreen-exit 让它们退出全屏后重试",
+            stats.skippedFullscreenPending));
+    }
+
     return result.ok ? kSuccess : kRuntimeFailure;
 }
 

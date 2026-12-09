@@ -294,3 +294,30 @@ WINTOOLS_TEST(LayoutStore_KeepsDisabledFlagAlongsideWindowState)
     CHECK(!read->windows[1].enabled);
     CHECK(read->windows[1].maximized);
 }
+
+// The full-screen flag travels with the record so a restore can tell "the layout wants it full
+// screen" from "it happens to be full screen now". Older files have no such flag and must load
+// as "not full screen", which is what a v3 file written before this existed means.
+WINTOOLS_TEST(LayoutStore_KeepsTheAppFullscreenFlag)
+{
+    const std::filesystem::path file = TempFile(L"appfullscreen.txt");
+
+    Layout layout = SampleLayout();
+    layout.windows[0].appFullscreen = true;
+    layout.windows[1].appFullscreen = false;
+    layout.windows[1].enabled = false;
+
+    CHECK(SaveLayout(layout, file));
+
+    const auto read = LoadLayout(file);
+    CHECK(read.has_value());
+    if (!read.has_value())
+    {
+        return;
+    }
+
+    CHECK(read->windows[0].appFullscreen);
+    CHECK(read->windows[0].enabled);
+    CHECK(!read->windows[1].appFullscreen);
+    CHECK(!read->windows[1].enabled);
+}

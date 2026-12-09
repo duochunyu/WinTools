@@ -175,7 +175,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
             return wintools::app::RunCapture();
 
         case wintools::app::Command::Apply:
-            return wintools::app::RunApply();
+            return wintools::app::RunApply(options.exitFullscreen);
 
         case wintools::app::Command::Show:
             return wintools::app::RunShow();
