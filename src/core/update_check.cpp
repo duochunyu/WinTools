@@ -99,13 +99,14 @@ UpdateCheck CheckForUpdate(
 
         result.feed = feed;
         result.available = true;
-        result.message = std::format(L"有新版本 {}", feed->version.Text());
+        result.message = std::format(
+            L"有新版本 {}（当前 {}）", feed->version.Text(), current.Text());
         return result;
     }
 
     if (reachedASource)
     {
-        result.message = L"已是最新版本";
+        result.message = std::format(L"已是最新版本 {}", current.Text());
         return result;
     }
 

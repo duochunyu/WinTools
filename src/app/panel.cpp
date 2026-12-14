@@ -1445,7 +1445,10 @@ bool Panel::Create(HINSTANCE instance, HICON icon)
     monitorInfo.cbSize = sizeof(monitorInfo);
     ::GetMonitorInfoW(monitor, &monitorInfo);
 
-    m_window = ::CreateWindowExW(0, kPanelClassName, L"WinTools 多屏工具", style,
+    const std::wstring windowTitle = util::i18n::Format(
+        L"WinTools {} {}", util::i18n::Text(L"多屏工具"), std::wstring_view{ wintools::kVersion });
+
+    m_window = ::CreateWindowExW(0, kPanelClassName, windowTitle.c_str(), style,
         monitorInfo.rcWork.left,
         monitorInfo.rcWork.top, kWidth, kDefaultHeight, nullptr, nullptr, instance, this);
 
@@ -3210,9 +3213,18 @@ void Panel::PaintTitleBar(HDC dc, const Geometry& geometry)
         RECT{ nameLeft, 0, nameLeft + 90, kTitleBarHeight }, baseline, L"WinTools");
 
     const int nameWidth = static_cast<int>(MeasureText(m_measure, m_fontTitle, L"WinTools").cx);
+    const int subtitleLeft = nameLeft + nameWidth + 9;
     DrawTextOnBaseline(dc, m_fontAux, t.text3,
-        RECT{ nameLeft + nameWidth + 9, 0, geometry.iconLanguage.left - 12, kTitleBarHeight },
-        baseline, L"多屏工具");
+        RECT{ subtitleLeft, 0, geometry.iconLanguage.left - 12, kTitleBarHeight }, baseline,
+        L"多屏工具");
+
+    // The version, where the eye already is after reading the name. It is the first thing a bug
+    // report needs, and the one place it can be read without opening anything.
+    const int subtitleWidth =
+        static_cast<int>(MeasureText(m_measure, m_fontAux, L"多屏工具").cx);
+    DrawTextOnBaseline(dc, m_fontAux, t.text3,
+        RECT{ subtitleLeft + subtitleWidth + 10, 0, geometry.iconLanguage.left - 12, kTitleBarHeight },
+        baseline, util::i18n::Format(L"v{}", std::wstring_view{ wintools::kVersion }));
 
     FillBox(dc, RECT{ 0, kTitleBarHeight - 1, m_clientW, kTitleBarHeight }, t.line);
 

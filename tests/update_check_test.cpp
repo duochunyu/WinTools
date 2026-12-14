@@ -1,6 +1,7 @@
 #include "test_framework.h"
 
 #include "core/update_check.h"
+#include "util/version.h"
 #include "util/text.h"
 
 #include <format>
@@ -182,7 +183,10 @@ WINTOOLS_TEST(Check_AllSourcesUpToDateReportsNoError)
     CHECK(!result.available);
     CHECK(!result.error);
     CHECK(!result.feed.has_value());
-    CHECK_EQ(result.message, std::wstring(L"已是最新版本"));
+    // The version travels with the verdict: "up to date" without a number leaves the user
+    // guessing which build it was talking about.
+    const std::wstring expected = std::wstring(L"已是最新版本 ") + current->Text();
+    CHECK_EQ(result.message, expected);
 }
 
 WINTOOLS_TEST(Check_FallsBackWhenFirstSourceFails)

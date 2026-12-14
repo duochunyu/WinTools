@@ -668,8 +668,10 @@ void Service::ShowTrayMenu()
     }
 
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(menu, MF_STRING, kMenuCheckUpdate,
-        util::i18n::Cstr(m_updateFeed.has_value() ? L"有新版本 · 查看说明" : L"检查更新"));
+    const std::wstring checkUpdate = m_updateFeed.has_value()
+        ? util::i18n::Format(L"有新版本 {} · 查看说明", m_updateFeed->version.Text())
+        : std::wstring{ util::i18n::Cstr(L"检查更新") };
+    ::AppendMenuW(menu, MF_STRING, kMenuCheckUpdate, checkUpdate.c_str());
 
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     ::AppendMenuW(menu, MF_STRING, kMenuQuit, util::i18n::Cstr(L"退出"));
@@ -959,13 +961,14 @@ void Service::FinishUpdateCheck()
         m_updateFeed = m_updateResult.feed;
         m_updateDismissed = false;
 
-        answer = util::i18n::Format(L"有新版本 {}", m_updateFeed->version.Text());
+        answer = util::i18n::Format(
+            L"有新版本 {}（当前 {}）", m_updateFeed->version.Text(), wintools::kVersion);
         SetStatus(answer);
     }
     else if (m_updateCheckManual)
     {
         answer = m_updateResult.ok
-            ? std::wstring{ util::i18n::Cstr(L"当前已是最新版本") }
+            ? util::i18n::Format(L"当前已是最新版本 {}", wintools::kVersion)
             : util::i18n::Format(L"检查更新失败：{}", m_updateResult.message);
         SetStatus(answer, !m_updateResult.ok);
     }
