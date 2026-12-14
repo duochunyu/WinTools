@@ -10,7 +10,8 @@ No installer; no network access unless you opt in to update checks.
 - **One wallpaper across displays**: pan, zoom and rotate one picture to frame every screen.
 - **Window layout memory**: after a display sleeps or reconnects, windows return where they were.
 - **Sticky notes on top**: five paper colours, stars, pasted screenshots, restored on restart.
-- **Area screenshot**: one shortcut, drag a box; paste it anywhere, or straight into a note.
+- **Area screenshot**: drag a box and mark it up straight away - arrows, boxes, text, mosaic;
+  resize the box any time before one double click finishes it.
 - **Optional updates**: off by default; read the release notes first, then install in one click.
 - **Desktop widgets**: the calendar and friends are being polished; more to come.
 

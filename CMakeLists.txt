@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(WinTools
-    VERSION 0.4.0
+    VERSION 0.4.1
     DESCRIPTION "Multi-monitor utilities for Windows: spanning wallpaper, window layout, sticky notes"
     LANGUAGES CXX)
 
@@ -72,6 +72,7 @@ add_library(wintools_core STATIC
     src/core/group.cpp
     src/core/hotkeys.cpp
     src/core/annotation.cpp
+    src/core/selection.cpp
     src/core/display_watcher.cpp
     src/core/lunar.cpp
     src/core/canvas.cpp
@@ -157,6 +158,7 @@ add_executable(wintools_tests
     tests/group_test.cpp
     tests/hotkeys_test.cpp
     tests/annotation_test.cpp
+    tests/selection_test.cpp
     tests/i18n_test.cpp
     tests/file_test.cpp
     tests/version_test.cpp

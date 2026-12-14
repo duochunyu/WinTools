@@ -1361,17 +1361,27 @@ void Note::TakeScreenshot()
         ::SendMessageW(m_body, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&caret));
     }
 
-    CapturedImage image;
-    if (!PickRegion(m_instance, image, kCaptureMaxWidth))
+    CaptureFrame frame;
+    if (!PickFrozen(m_instance, frame))
     {
         return;
     }
 
-    // Same editor as the screenshot command. The note gets a shrunk copy - the picker already
-    // capped it - because a 4K grab would be tens of megabytes once it is hex-encoded into the
-    // note's RTF and rewritten on every autosave.
-    const AnnotatedCapture edited = AnnotateCapture(m_instance, image);
+    // Same editor as the screenshot command, on the same frozen frame: the rectangle stays
+    // changeable while the user marks the picture up.
+    const AnnotatedCapture edited = AnnotateCapture(m_instance, frame);
+    DestroyCaptureFrame(frame);
+
     if (!edited.confirmed)
+    {
+        return;
+    }
+
+    // Shrunk on the way into the note, not before the annotation: a mark drawn on a half-size
+    // picture lands on the wrong pixels. A 4K grab would be tens of megabytes once it is
+    // hex-encoded into the note's RTF and rewritten on every autosave.
+    CapturedImage picture = edited.image;
+    if (!ShrinkCapture(picture, kCaptureMaxWidth))
     {
         return;
     }
@@ -1382,7 +1392,7 @@ void Note::TakeScreenshot()
         ::SendMessageW(m_body, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&caret));
     }
 
-    InsertPicture(edited.image.png, edited.image.width, edited.image.height);
+    InsertPicture(picture.png, picture.width, picture.height);
 }
 
 LRESULT CALLBACK Note::BodyProc(HWND body, UINT message, WPARAM wparam, LPARAM lparam)

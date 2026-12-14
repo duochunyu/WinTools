@@ -35,15 +35,39 @@ struct CapturedImage
 /// resolution - shrinking it before they have decided what to do with it would be a silent loss.
 inline constexpr int kCaptureMaxWidth = 960;
 
-/// Lets the user drag a rectangle and returns it.
+/// The frozen desktop a capture was cut from, kept alive after the drag.
 ///
-/// The overlay covers the whole virtual desktop with a frozen screenshot, dimmed everywhere and
-/// left untouched inside the rubber band, so the user selects from exactly the pixels they will
-/// keep. Returns false when they cancel with Esc or the right mouse button, or when the drag is too
-/// small to be anything but a stray click.
+/// The annotation editor works on this rather than on the rectangle the drag happened to produce:
+/// the user can still move or resize the rectangle while they annotate, and the pixels for the new
+/// rectangle have to come from the moment they framed, not from a second grab of a screen that has
+/// moved on since. The picker owns the GDI objects and destroys them once the editor returns.
+struct CaptureFrame
+{
+    /// The frozen desktop, top-down 32bpp, its own origin at (0,0).
+    HDC dc{};
+    int width{};
+    int height{};
+
+    /// What the user outlined, in frame coordinates.
+    RECT selection{};
+
+    /// Where the frame's (0,0) sits in virtual-screen coordinates.
+    POINT origin{};
+};
+
+/// Releases what a frame holds. Safe on an empty one.
+void DestroyCaptureFrame(CaptureFrame& frame);
+
+/// The same drag as PickRegion, but it keeps the frozen screen instead of cropping it.
 ///
-/// maxWidth caps the stored width; zero keeps the capture at native resolution.
-[[nodiscard]] bool PickRegion(HINSTANCE instance, CapturedImage& image, int maxWidth = 0);
+/// Returns false on the same cancels, and leaves `frame` empty when it does.
+[[nodiscard]] bool PickFrozen(HINSTANCE instance, CaptureFrame& frame);
+
+/// Copies a rectangle of the frame as top-down 32-bit BGRA.
+///
+/// Shared by the editor's first crop and by every redraw after the rectangle changes; encoding a
+/// PNG here would be wasted work, because the user has not finished deciding what the picture is.
+[[nodiscard]] bool CropFrame(const CaptureFrame& frame, const RECT& region, CapturedImage& image);
 
 /// A top-down 32bpp DIB section with its pixel buffer exposed.
 ///
@@ -82,13 +106,23 @@ struct CaptureOutcome
 /// Puts a capture on the clipboard as a picture, in both the pixel and the PNG formats.
 [[nodiscard]] bool CopyImageToClipboard(const CapturedImage& image);
 
-/// The whole screenshot flow: drag a region, annotate it, then copy or save.
+/// The whole screenshot flow: drag a region, annotate the frozen frame, then copy or save.
 ///
-/// The editor is what the tray command and the global shortcut open; it hands the finished picture
-/// to the clipboard unless the user picked a file. A picture the user confirmed but did not
-/// dispatch goes to the clipboard as well, because that is the one destination that needs no
-/// follow-up question and is what a screenshot is usually for.
+/// There is one decision in the middle - the final double click - not two: releasing the drag
+/// already leaves the user in the annotation editor, with the rectangle still changeable. The
+/// editor hands the finished picture to the clipboard unless the user picked a file. A picture the
+/// user confirmed but did not dispatch goes to the clipboard as well, because that is the one
+/// destination that needs no follow-up question and is what a screenshot is usually for.
 [[nodiscard]] CaptureOutcome TakeScreenshot(HINSTANCE instance);
+
+/// Shrinks a capture so it is at most `maxWidth` wide, re-encoding the PNG. A no-op when it
+/// already fits.
+///
+/// The note path needs this rather than a capped picker: the picture is annotated at native
+/// resolution - a mark drawn on a half-size picture is a mark drawn on the wrong pixels - and only
+/// shrunk on the way into the note, which stores it as hex-encoded RTF and rewrites it on every
+/// autosave.
+[[nodiscard]] bool ShrinkCapture(CapturedImage& image, int maxWidth);
 
 /// Encodes a rectangle of 32-bit BGRA pixels as a PNG.
 ///

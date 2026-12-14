@@ -22,6 +22,7 @@
 
 #include "app/capture_guard.h"
 #include "core/annotation.h"
+#include "core/selection.h"
 #include "util/file.h"
 #include "util/i18n.h"
 #include "util/log.h"
@@ -35,6 +36,7 @@ namespace
 
 constexpr wchar_t kEditorClass[] = L"WinTools.CaptureEditor.7c1d3e90";
 constexpr wchar_t kBarClass[] = L"WinTools.CaptureBar.4f8a2c61";
+constexpr wchar_t kRingClass[] = L"WinTools.CaptureRing.5e0b7a13";
 
 // --- chrome -----------------------------------------------------------------------------------
 //
@@ -59,6 +61,11 @@ constexpr BYTE kBarAlpha = 0xD8;
 constexpr BYTE kButtonAlpha = 0xF0;
 
 constexpr int kBarHeight = 34;
+
+/// Thickness of the band that marks the rectangle, in design units. It is a window of its own,
+/// placed outside the picture: the editor's window *is* the picture, so anything painted on the
+/// border would be painted on the shot.
+constexpr int kFrameWidth = 4;
 constexpr int kBarPadding = 6;
 /// Vertical padding is smaller than the horizontal one: the bar is one row of 26-unit buttons, and
 /// 6 on all four sides would make it noticeably taller than the buttons need.
@@ -77,6 +84,10 @@ constexpr int kBarInset = 8;
 /// Distance between the picture and a toolbar that sits outside it.
 constexpr int kBarGap = 6;
 constexpr int kAnnotationFontHeight = 22;
+
+/// Smallest rectangle the frame can be dragged down to, in pixels. Below this the picture is not
+/// worth taking, and the handles would sit on top of each other.
+constexpr int kMinimumSelection = 8;
 
 /// Mosaic geometry, in image pixels: the block that one sample stands for, and how wide the brush
 /// that lays it down is. Both are deliberately coarse - a redaction that can be read through is
@@ -129,6 +140,11 @@ struct EditorState
     HWND window{}; // the picture
     HWND bar{};    // the floating toolbar
     HWND tooltip{};
+    /// The band around the picture. Its own window because the picture's window cannot paint
+    /// outside itself, and a border that eats four pixels of the shot is worse than no border.
+    HWND ring{};
+    int ringWidth{};   // the last size the ring's hole was cut for
+    int ringHeight{};
 
     int dpi{ 96 };
     int barWidth{};
@@ -144,9 +160,23 @@ struct EditorState
 
     bool dragging{};
     bool draggingPicture{};
-    POINT pictureAnchor{};
-    POINT pictureOrigin{};
     int editing{ -1 };
+
+    /// The frozen desktop the picture is cut from, and the rectangle of it the user is looking at.
+    /// The rectangle is the one thing the user keeps changing after the drag: it is what the frame
+    /// draws, what the toolbar hangs off, and what the marks are clipped by.
+    const CaptureFrame* frame{};
+    RECT selection{};
+
+    /// Which edge or corner the pointer is on: that is both the cursor and the grips that appear.
+    core::SelectionGrab grip{ core::SelectionGrab::None };
+    core::SelectionGrab resizing{ core::SelectionGrab::None };
+
+    /// The rectangle and the pointer as they were when a drag of the frame began, in screen
+    /// coordinates: the window is moving under the pointer, so client coordinates would be a
+    /// moving target.
+    RECT resizeStart{};
+    POINT resizeAnchor{};
     int hover{ kIdNone };
     int pressed{ kIdNone };
 
@@ -159,9 +189,10 @@ struct EditorState
     POINT barGrabAnchor{};
     POINT barGrabOrigin{};
 
-    const CapturedImage* base{};
-    HBITMAP baseBitmap{};
-    HDC baseDc{};
+    /// The pixels for the current rectangle. Refreshed when the rectangle settles - the paint path
+    /// blits the frozen frame directly, so a drag never pays for a full crop per mouse move.
+    CapturedImage base{};
+    bool pixelsDirty{};
 
     HFONT textFont{};
     int textHeight{};
@@ -505,7 +536,7 @@ void LayoutBar(EditorState& state)
     // boundaries instead of a strip hanging off one side - which is what "the toolbar looks
     // awkward on a small selection" was about. Below the minimum the wrap would produce more rows
     // than bar, so the single row wins and simply overhangs.
-    const int pictureWidth = state.base != nullptr ? state.base->width : 0;
+    const int pictureWidth = state.base.width;
     const int limit = (pictureWidth > 0 && natural > pictureWidth
                           && pictureWidth >= Scale(state, kBarWrapMinimum))
         ? pictureWidth
@@ -772,6 +803,91 @@ void RenderBar(EditorState& state)
     PresentBar(state.bar, where, canvas);
 }
 
+// --- the frame around the picture --------------------------------------------------------------
+
+/// Sits the band around the picture, outside it.
+///
+/// The hole in the middle is what keeps the band off the shot: the window paints only the four
+/// strips. Position follows every drag and is cheap; the region is rebuilt only when the size
+/// actually changes, because that is the expensive half.
+void PlaceRing(EditorState& state)
+{
+    if (state.ring == nullptr || state.frame == nullptr)
+    {
+        return;
+    }
+
+    const int border = std::max(2, Scale(state, kFrameWidth));
+    const RECT& box = state.base.screenRect;
+    const int width = static_cast<int>(box.right - box.left) + border * 2;
+    const int height = static_cast<int>(box.bottom - box.top) + border * 2;
+    if (width <= 0 || height <= 0)
+    {
+        return;
+    }
+
+    ::SetWindowPos(state.ring, HWND_TOPMOST, box.left - border, box.top - border, width, height,
+        SWP_NOACTIVATE);
+
+    if (width == state.ringWidth && height == state.ringHeight)
+    {
+        return;
+    }
+
+    const HRGN outer = ::CreateRectRgn(0, 0, width, height);
+    const HRGN hole = ::CreateRectRgn(border, border, width - border, height - border);
+    ::CombineRgn(outer, outer, hole, RGN_DIFF);
+    ::DeleteObject(hole);
+
+    // SetWindowRgn takes the region over on success; only a failure leaves it with us.
+    if (::SetWindowRgn(state.ring, outer, TRUE) == 0)
+    {
+        ::DeleteObject(outer);
+    }
+
+    state.ringWidth = width;
+    state.ringHeight = height;
+}
+
+LRESULT CALLBACK RingProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
+{
+    switch (message)
+    {
+        case WM_NCHITTEST:
+            // Decoration does not get to eat a click meant for the desktop beside it.
+            return HTTRANSPARENT;
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT:
+        {
+            PAINTSTRUCT paint{};
+            const HDC dc = ::BeginPaint(window, &paint);
+
+            RECT client{};
+            ::GetClientRect(window, &client);
+            const HBRUSH fill = ::CreateSolidBrush(kAccent);
+            ::FillRect(dc, &client, fill);
+            ::DeleteObject(fill);
+
+            // A hairline on the outside edge: the accent alone disappears against a bright
+            // desktop, and the picture is right there on the other side of the band.
+            const HBRUSH ink = ::CreateSolidBrush(kAccentInk);
+            ::FrameRect(dc, &client, ink);
+            ::DeleteObject(ink);
+
+            ::EndPaint(window, &paint);
+            return 0;
+        }
+
+        default:
+            break;
+    }
+
+    return ::DefWindowProcW(window, message, wparam, lparam);
+}
+
 // --- painting the picture ---------------------------------------------------------------------
 
 void PaintShapes(Gdiplus::Graphics& graphics, const std::vector<core::Annotation>& annotations,
@@ -923,16 +1039,71 @@ void PaintTexts(HDC dc, const std::vector<core::Annotation>& annotations, POINT 
     ::SelectObject(dc, oldFont);
 }
 
+/// Draws the eight grips, on the inside of the frame.
+///
+/// Inside because the window is the picture: a grip centred on the border would be half clipped
+/// away, and half a handle reads as a glitch. They only appear while the pointer is on the frame,
+/// so the chrome is not permanently wrapped around the shot.
+void DrawGrips(HDC dc, const RECT& box)
+{
+    constexpr core::SelectionGrab kAll[] = { core::SelectionGrab::TopLeft,
+        core::SelectionGrab::Top, core::SelectionGrab::TopRight, core::SelectionGrab::Right,
+        core::SelectionGrab::BottomRight, core::SelectionGrab::Bottom,
+        core::SelectionGrab::BottomLeft, core::SelectionGrab::Left };
+
+    const HBRUSH fill = ::CreateSolidBrush(kAccent);
+    const HPEN edge = ::CreatePen(PS_SOLID, 1, kAccentInk);
+    const HGDIOBJ oldBrush = ::SelectObject(dc, fill);
+    const HGDIOBJ oldPen = ::SelectObject(dc, edge);
+
+    const int size = core::kSelectionHandleSize;
+    for (const core::SelectionGrab grab : kAll)
+    {
+        int x = box.left;
+        if (grab == core::SelectionGrab::Right || grab == core::SelectionGrab::TopRight
+            || grab == core::SelectionGrab::BottomRight)
+        {
+            x = box.right - size;
+        }
+        else if (grab == core::SelectionGrab::Top || grab == core::SelectionGrab::Bottom)
+        {
+            x = (box.left + box.right - size) / 2;
+        }
+
+        int y = box.top;
+        if (grab == core::SelectionGrab::Bottom || grab == core::SelectionGrab::BottomLeft
+            || grab == core::SelectionGrab::BottomRight)
+        {
+            y = box.bottom - size;
+        }
+        else if (grab == core::SelectionGrab::Left || grab == core::SelectionGrab::Right)
+        {
+            y = (box.top + box.bottom - size) / 2;
+        }
+
+        ::Rectangle(dc, x, y, x + size, y + size);
+    }
+
+    ::SelectObject(dc, oldPen);
+    ::SelectObject(dc, oldBrush);
+    ::DeleteObject(edge);
+    ::DeleteObject(fill);
+}
+
 void PaintEditor(EditorState& state, HDC dc, const RECT& clip)
 {
-    if (state.baseDc != nullptr && state.base != nullptr)
+    if (state.frame != nullptr)
     {
         RECT target{};
-        const RECT whole{ 0, 0, state.base->width, state.base->height };
+        const RECT whole{ 0, 0, state.base.width, state.base.height };
         if (::IntersectRect(&target, &whole, &clip) != FALSE)
         {
+            // Straight from the frozen frame, at where the rectangle currently sits: the picture is
+            // whatever the frame holds at this position, which is what makes the rectangle
+            // changeable without a second grab of a screen that has moved on.
             ::BitBlt(dc, target.left, target.top, target.right - target.left,
-                target.bottom - target.top, state.baseDc, target.left, target.top, SRCCOPY);
+                target.bottom - target.top, state.frame->dc,
+                state.selection.left + target.left, state.selection.top + target.top, SRCCOPY);
         }
     }
 
@@ -940,7 +1111,7 @@ void PaintEditor(EditorState& state, HDC dc, const RECT& clip)
     {
         Gdiplus::Graphics graphics(dc);
         PaintShapes(graphics, state.annotations, POINT{ 0, 0 }, state.mosaic.get(),
-            state.base->width, state.base->height);
+            state.base.width, state.base.height);
     }
 
     PaintTexts(dc, state.annotations, POINT{ 0, 0 }, state.textFont);
@@ -965,10 +1136,15 @@ void PaintEditor(EditorState& state, HDC dc, const RECT& clip)
     // The picker drew this frame around the rubber band. Keeping it here is what tells the user
     // that the frozen picture filling the screen is still their selection and not the desktop -
     // without it the editor is invisible until they find the toolbar.
-    const RECT client{ 0, 0, state.base->width, state.base->height };
+    const RECT client{ 0, 0, state.base.width, state.base.height };
     const HBRUSH frame = ::CreateSolidBrush(kAccent);
     ::FrameRect(dc, &client, frame);
     ::DeleteObject(frame);
+
+    if (state.grip != core::SelectionGrab::None || state.resizing != core::SelectionGrab::None)
+    {
+        DrawGrips(dc, client);
+    }
 }
 
 // --- actions ----------------------------------------------------------------------------------
@@ -1115,19 +1291,51 @@ std::unique_ptr<Gdiplus::Bitmap> BuildMosaic(const CapturedImage& base)
     return mosaic;
 }
 
+/// Re-crops the picture for the current rectangle.
+///
+/// Separate from `ApplySelection` on purpose: moving or resizing the window is cheap and happens on
+/// every mouse move, while this copies the whole selection and can wait until the drag settles.
+bool RefreshPixels(EditorState& state)
+{
+    if (state.frame == nullptr)
+    {
+        return false;
+    }
+
+    CapturedImage fresh;
+    if (!CropFrame(*state.frame, state.selection, fresh))
+    {
+        return false;
+    }
+
+    state.base.bgra = std::move(fresh.bgra);
+    state.base.width = fresh.width;
+    state.base.height = fresh.height;
+    state.base.screenRect = fresh.screenRect;
+    state.base.png.clear();
+    state.pixelsDirty = false;
+    state.mosaic.reset();
+    return true;
+}
+
 bool RenderFinal(EditorState& state)
 {
-    if (state.base == nullptr || state.base->width <= 0 || state.base->height <= 0)
+    if (state.pixelsDirty && !RefreshPixels(state))
+    {
+        return false;
+    }
+
+    if (state.base.width <= 0 || state.base.height <= 0)
     {
         return false;
     }
 
     state.rendered = CapturedImage{};
 
-    const int width = state.base->width;
-    const int height = state.base->height;
+    const int width = state.base.width;
+    const int height = state.base.height;
     const std::size_t bytes = static_cast<std::size_t>(width) * 4 * static_cast<std::size_t>(height);
-    if (state.base->bgra.size() < bytes)
+    if (state.base.bgra.size() < bytes)
     {
         return false;
     }
@@ -1140,7 +1348,7 @@ bool RenderFinal(EditorState& state)
         return false;
     }
 
-    std::memcpy(bits, state.base->bgra.data(), bytes);
+    std::memcpy(bits, state.base.bgra.data(), bytes);
 
     const HDC screen = ::GetDC(nullptr);
     const HDC memory = ::CreateCompatibleDC(screen);
@@ -1179,7 +1387,7 @@ bool RenderFinal(EditorState& state)
     state.rendered.width = width;
     state.rendered.height = height;
     state.rendered.bgra.assign(raw, raw + bytes);
-    state.rendered.screenRect = state.base->screenRect;
+    state.rendered.screenRect = state.base.screenRect;
 
     const bool ok = EncodePng(bits, width, height, state.rendered.png);
     ::DeleteObject(bitmap);
@@ -1530,30 +1738,221 @@ LRESULT CALLBACK BarProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam
 
 void ClampToPicture(const EditorState& state, POINT& point)
 {
-    point.x = std::clamp<LONG>(point.x, 0, std::max<LONG>(0, state.base->width - 1));
-    point.y = std::clamp<LONG>(point.y, 0, std::max<LONG>(0, state.base->height - 1));
+    point.x = std::clamp<LONG>(point.x, 0, std::max<LONG>(0, state.base.width - 1));
+    point.y = std::clamp<LONG>(point.y, 0, std::max<LONG>(0, state.base.height - 1));
 }
 
-/// Carries the frozen frame, and the toolbar with it.
+/// The edges of the frozen frame, in frame coordinates.
+RECT FrameBounds(const EditorState& state)
+{
+    if (state.frame == nullptr)
+    {
+        return RECT{};
+    }
+
+    return RECT{ 0, 0, state.frame->width, state.frame->height };
+}
+
+/// Moves every mark, so the picture can move under it.
 ///
-/// The toolbar is a separate topmost window, so it does not follow its owner on its own; it is
-/// moved by the same delta instead of being re-rendered, which would rebuild a bitmap on every
-/// mouse move just to change where it sits.
-void MovePictureBy(EditorState& state)
+/// Marks live in picture pixels - the same space the export uses - so when the rectangle's top-left
+/// moves, the marks have to move the other way to stay on the content they were drawn over. This is
+/// also what makes a smaller rectangle crop them: whatever ends up outside the picture is simply
+/// not drawn, and comes back if the rectangle is grown again.
+void ShiftMarks(EditorState& state, int dx, int dy)
+{
+    if (dx == 0 && dy == 0)
+    {
+        return;
+    }
+
+    for (core::Annotation& mark : state.annotations)
+    {
+        mark.from.x += dx;
+        mark.from.y += dy;
+        mark.to.x += dx;
+        mark.to.y += dy;
+        for (POINT& point : mark.points)
+        {
+            point.x += dx;
+            point.y += dy;
+        }
+    }
+}
+
+/// Puts the window where the rectangle says, and keeps everything hanging off it in step.
+void ApplySelection(EditorState& state, const RECT& next)
+{
+    const int dx = next.left - state.selection.left;
+    const int dy = next.top - state.selection.top;
+
+    state.selection = next;
+    state.base.width = next.right - next.left;
+    state.base.height = next.bottom - next.top;
+    state.pixelsDirty = true;
+
+    if (state.frame != nullptr)
+    {
+        state.base.screenRect = RECT{ state.frame->origin.x + next.left,
+            state.frame->origin.y + next.top, state.frame->origin.x + next.right,
+            state.frame->origin.y + next.bottom };
+
+        ::SetWindowPos(state.window, HWND_TOPMOST, state.base.screenRect.left,
+            state.base.screenRect.top, state.base.width, state.base.height, SWP_NOACTIVATE);
+    }
+
+    // The window's client origin moved with it, so the marks move the other way to stay on the
+    // same pixels of the picture.
+    ShiftMarks(state, -dx, -dy);
+
+    PlaceRing(state);
+
+    if (!state.dragging && !state.draggingPicture && state.resizing == core::SelectionGrab::None)
+    {
+        // Settled: now the pixels can be copied, and the toolbar re-fitted to the new width.
+        RefreshPixels(state);
+        RenderBar(state);
+    }
+    else if (state.bar != nullptr)
+    {
+        // Mid-drag: the bar only has to follow the window. Re-rendering it here would rebuild a
+        // bitmap on every mouse move just to change where it sits.
+        state.barScreen = BarScreenPosition(state);
+        ::SetWindowPos(state.bar, HWND_TOPMOST, state.barScreen.x, state.barScreen.y, 0, 0,
+            SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    ::InvalidateRect(state.window, nullptr, FALSE);
+}
+
+/// The rectangle the pointer is dragging towards, in frame coordinates.
+///
+/// Measured from the screen, never from the client: the window moves and resizes under the pointer
+/// during the drag, so a client point would be a point in a coordinate system this call is busy
+/// changing.
+RECT DraggedSelection(const EditorState& state)
 {
     POINT cursor{};
     ::GetCursorPos(&cursor);
 
-    const int dx = cursor.x - state.pictureAnchor.x;
-    const int dy = cursor.y - state.pictureAnchor.y;
+    const int dx = cursor.x - state.resizeAnchor.x;
+    const int dy = cursor.y - state.resizeAnchor.y;
 
-    ::SetWindowPos(state.window, HWND_TOPMOST, state.pictureOrigin.x + dx,
-        state.pictureOrigin.y + dy, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+    const RECT bounds = FrameBounds(state);
+    const int boundLeft = static_cast<int>(bounds.left);
+    const int boundTop = static_cast<int>(bounds.top);
+    const int boundRight = static_cast<int>(bounds.right);
+    const int boundBottom = static_cast<int>(bounds.bottom);
+    const int minimum = std::min(
+        kMinimumSelection, std::min(boundRight - boundLeft, boundBottom - boundTop));
 
-    if (state.bar != nullptr)
+    const int startLeft = static_cast<int>(state.resizeStart.left);
+    const int startTop = static_cast<int>(state.resizeStart.top);
+    const int startRight = static_cast<int>(state.resizeStart.right);
+    const int startBottom = static_cast<int>(state.resizeStart.bottom);
+    int left = startLeft;
+    int top = startTop;
+    int right = startRight;
+    int bottom = startBottom;
+
+    if (state.resizing == core::SelectionGrab::None)
     {
-        ::SetWindowPos(state.bar, HWND_TOPMOST, state.barScreen.x + dx, state.barScreen.y + dy, 0, 0,
-            SWP_NOSIZE | SWP_NOACTIVATE);
+        // The Move tool: the rectangle keeps its size and is pushed back inside the frame, so it
+        // stays whole instead of shrinking against the side of the screen.
+        left += dx;
+        top += dy;
+        right += dx;
+        bottom += dy;
+
+        if (left < boundLeft)
+        {
+            right += boundLeft - left;
+            left = boundLeft;
+        }
+        if (top < boundTop)
+        {
+            bottom += boundTop - top;
+            top = boundTop;
+        }
+        if (right > boundRight)
+        {
+            left -= right - boundRight;
+            right = boundRight;
+        }
+        if (bottom > boundBottom)
+        {
+            top -= bottom - boundBottom;
+            bottom = boundBottom;
+        }
+
+        return RECT{ left, top, right, bottom };
+    }
+
+    const bool gripLeft = state.resizing == core::SelectionGrab::Left
+        || state.resizing == core::SelectionGrab::TopLeft
+        || state.resizing == core::SelectionGrab::BottomLeft;
+    const bool gripRight = state.resizing == core::SelectionGrab::Right
+        || state.resizing == core::SelectionGrab::TopRight
+        || state.resizing == core::SelectionGrab::BottomRight;
+    const bool gripTop = state.resizing == core::SelectionGrab::Top
+        || state.resizing == core::SelectionGrab::TopLeft
+        || state.resizing == core::SelectionGrab::TopRight;
+    const bool gripBottom = state.resizing == core::SelectionGrab::Bottom
+        || state.resizing == core::SelectionGrab::BottomLeft
+        || state.resizing == core::SelectionGrab::BottomRight;
+
+    if (gripLeft)
+    {
+        left = std::clamp(startLeft + dx, boundLeft, startRight - minimum);
+    }
+    if (gripRight)
+    {
+        right = std::clamp(startRight + dx, startLeft + minimum, boundRight);
+    }
+    if (gripTop)
+    {
+        top = std::clamp(startTop + dy, boundTop, startBottom - minimum);
+    }
+    if (gripBottom)
+    {
+        bottom = std::clamp(startBottom + dy, startTop + minimum, boundBottom);
+    }
+
+    return RECT{ left, top, right, bottom };
+}
+
+/// Cross while drawing, I-beam where text is about to be typed.
+LPWSTR ToolCursor(const EditorState& state)
+{
+    return state.tool == kIdText ? IDC_IBEAM : IDC_CROSS;
+}
+
+/// The cursor for the part of the frame under the pointer.
+///
+/// The frame's grips always win: resizing works whatever tool is selected, and the cursor is the
+/// only place that says so. An interior point belongs to the tool - "move" means the frame only
+/// when the move tool is the one that would actually move it, which is what left a four-way arrow
+/// over an arrow tool.
+LPWSTR CursorFor(const EditorState& state, core::SelectionGrab grip)
+{
+    switch (grip)
+    {
+        case core::SelectionGrab::Left:
+        case core::SelectionGrab::Right:
+            return IDC_SIZEWE;
+        case core::SelectionGrab::Top:
+        case core::SelectionGrab::Bottom:
+            return IDC_SIZENS;
+        case core::SelectionGrab::TopLeft:
+        case core::SelectionGrab::BottomRight:
+            return IDC_SIZENWSE;
+        case core::SelectionGrab::TopRight:
+        case core::SelectionGrab::BottomLeft:
+            return IDC_SIZENESW;
+        case core::SelectionGrab::Move:
+            return state.tool == kIdMove ? IDC_SIZEALL : ToolCursor(state);
+        default:
+            return ToolCursor(state);
     }
 }
 
@@ -1570,17 +1969,19 @@ LRESULT CALLBACK EditorProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         case WM_SETCURSOR:
             if (LOWORD(lparam) == HTCLIENT)
             {
-                ::SetCursor(::LoadCursorW(
-                    nullptr, state->tool == kIdMove ? IDC_SIZEALL : IDC_CROSS));
+                // The frame is a target in its own right, whatever tool is selected: resizing is
+                // how the area is still changed this late, and the cursor is the only place that
+                // says so.
+                ::SetCursor(::LoadCursorW(nullptr, CursorFor(*state, state->grip)));
                 return TRUE;
             }
             break;
 
         case WM_MOUSEMOVE:
         {
-            if (state->draggingPicture)
+            if (state->resizing != core::SelectionGrab::None || state->draggingPicture)
             {
-                MovePictureBy(*state);
+                ApplySelection(*state, DraggedSelection(*state));
                 return 0;
             }
 
@@ -1610,7 +2011,27 @@ LRESULT CALLBACK EditorProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
                 RECT dirty{};
                 ::UnionRect(&dirty, &before, &after);
                 InvalidatePicture(*state, dirty);
+                return 0;
             }
+
+            // Hovering: which part of the frame is under the pointer decides the cursor, and the
+            // grips appear while it is on the frame. Nothing is dragged, so this is the only place
+            // that can notice.
+            const POINT here{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+            const RECT client{ 0, 0, state->base.width, state->base.height };
+            const core::SelectionGrab grip = core::SelectionGrabAt(client, here);
+            if (grip != state->grip)
+            {
+                state->grip = grip;
+
+                RECT dirty = client;
+                ::InflateRect(&dirty, 4, 4);
+                ::InvalidateRect(window, &dirty, FALSE);
+            }
+
+            // Set every time, not only when the grip changes: picking another tool from the
+            // toolbar changes what the pointer means without moving it.
+            ::SetCursor(::LoadCursorW(nullptr, CursorFor(*state, grip)));
             return 0;
         }
 
@@ -1619,8 +2040,23 @@ LRESULT CALLBACK EditorProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             const POINT here{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
             ::SetFocus(window);
 
-            if (state->base == nullptr)
+            if (state->base.width <= 0)
             {
+                return 0;
+            }
+
+            // The frame comes before any tool: a press on the border resizes, which is how the
+            // area is still changed after the drag. The inside belongs to the tool, as before.
+            const RECT client{ 0, 0, state->base.width, state->base.height };
+            const core::SelectionGrab grip = core::SelectionGrabAt(client, here);
+            if (grip != core::SelectionGrab::None && grip != core::SelectionGrab::Move)
+            {
+                CommitText(*state);
+                state->grip = grip;
+                state->resizing = grip;
+                state->resizeStart = state->selection;
+                ::GetCursorPos(&state->resizeAnchor);
+                ::SetCapture(window);
                 return 0;
             }
 
@@ -1629,14 +2065,11 @@ LRESULT CALLBACK EditorProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
 
             if (state->tool == kIdMove)
             {
-                // The default tool: the picture itself is the handle. Nothing is drawn, so the
-                // first drag after confirming a selection nudges the frozen frame instead of
-                // leaving a stray arrow on it.
+                // The default tool: the rectangle is the handle. Nothing is drawn, so the first
+                // drag after the selection moves the frame instead of leaving a stray arrow on it.
                 CommitText(*state);
-                RECT box{};
-                ::GetWindowRect(window, &box);
-                ::GetCursorPos(&state->pictureAnchor);
-                state->pictureOrigin = POINT{ box.left, box.top };
+                state->resizeStart = state->selection;
+                ::GetCursorPos(&state->resizeAnchor);
                 state->draggingPicture = true;
                 ::SetCapture(window);
                 return 0;
@@ -1661,7 +2094,13 @@ LRESULT CALLBACK EditorProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
 
             if (mark.tool == core::AnnotationTool::Mosaic && state->mosaic == nullptr)
             {
-                state->mosaic = BuildMosaic(*state->base);
+                // The mosaic is built from the pixels of the current rectangle, and those are only
+                // refreshed when a drag settles.
+                if (state->pixelsDirty)
+                {
+                    RefreshPixels(*state);
+                }
+                state->mosaic = BuildMosaic(state->base);
             }
 
             if (mark.tool == core::AnnotationTool::Pen || mark.tool == core::AnnotationTool::Mosaic)
@@ -1678,10 +2117,26 @@ LRESULT CALLBACK EditorProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
 
         case WM_LBUTTONUP:
         {
+            if (state->resizing != core::SelectionGrab::None)
+            {
+                state->resizing = core::SelectionGrab::None;
+                ::ReleaseCapture();
+
+                // The drag only moved the window around the frozen frame; the pixels for it are
+                // copied now that the rectangle has settled.
+                RefreshPixels(*state);
+                RenderBar(*state);
+                ::InvalidateRect(window, nullptr, FALSE);
+                return 0;
+            }
+
             if (state->draggingPicture)
             {
                 state->draggingPicture = false;
                 ::ReleaseCapture();
+                RefreshPixels(*state);
+                RenderBar(*state);
+                ::InvalidateRect(window, nullptr, FALSE);
                 return 0;
             }
 
@@ -1890,6 +2345,13 @@ bool RegisterEditorClasses(HINSTANCE instance)
     editor.hCursor = ::LoadCursorW(nullptr, IDC_CROSS);
     editor.lpszClassName = kEditorClass;
 
+    WNDCLASSEXW ring{};
+    ring.cbSize = sizeof(ring);
+    ring.lpfnWndProc = &RingProc;
+    ring.hInstance = instance;
+    ring.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+    ring.lpszClassName = kRingClass;
+
     WNDCLASSEXW bar{};
     bar.cbSize = sizeof(bar);
     bar.lpfnWndProc = &BarProc;
@@ -1897,7 +2359,7 @@ bool RegisterEditorClasses(HINSTANCE instance)
     bar.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
     bar.lpszClassName = kBarClass;
 
-    for (const WNDCLASSEXW* entry : { &editor, &bar })
+    for (const WNDCLASSEXW* entry : { &editor, &ring, &bar })
     {
         if (::RegisterClassExW(entry) == 0 && ::GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
         {
@@ -1912,11 +2374,13 @@ bool RegisterEditorClasses(HINSTANCE instance)
 
 } // namespace
 
-AnnotatedCapture AnnotateCapture(HINSTANCE instance, const CapturedImage& base)
+AnnotatedCapture AnnotateCapture(HINSTANCE instance, const CaptureFrame& frame)
 {
     AnnotatedCapture outcome;
 
-    if (base.width <= 0 || base.height <= 0 || base.bgra.empty())
+    const RECT region = frame.selection;
+    if (frame.dc == nullptr || frame.width <= 0 || frame.height <= 0 || region.right <= region.left
+        || region.bottom <= region.top)
     {
         return outcome;
     }
@@ -1936,14 +2400,26 @@ AnnotatedCapture AnnotateCapture(HINSTANCE instance, const CapturedImage& base)
         return outcome;
     }
 
+    CapturedImage initial;
+    if (!CropFrame(frame, region, initial))
+    {
+        util::LogError(L"capture editor: cannot crop the frame");
+        return outcome;
+    }
+
     EditorState state;
-    state.base = &base;
+    state.frame = &frame;
+    state.selection = region;
+    state.base = std::move(initial);
     g_editor = &state;
 
     // The window is the picture: no title bar, no strip on top, nothing that moves the captured
     // pixels away from where the user selected them.
+    const int width = region.right - region.left;
+    const int height = region.bottom - region.top;
+
     const HWND window = ::CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kEditorClass, L"",
-        WS_POPUP, 0, 0, base.width, base.height, nullptr, nullptr, instance, nullptr);
+        WS_POPUP, 0, 0, width, height, nullptr, nullptr, instance, nullptr);
     if (window == nullptr)
     {
         g_editor = nullptr;
@@ -1966,52 +2442,24 @@ AnnotatedCapture AnnotateCapture(HINSTANCE instance, const CapturedImage& base)
     state.textLineHeight = MeasureText(measure, state.textFont, L"Ag").cy;
     ::ReleaseDC(window, measure);
 
-    // The frozen frame the marks are drawn on. Built once: every repaint blits from it, so dragging
-    // a shape never re-grabs the screen.
-    {
-        const HDC screen = ::GetDC(nullptr);
-        void* bits = nullptr;
-        state.baseBitmap = CreateTopDownDib(screen, base.width, base.height, &bits);
-        if (state.baseBitmap != nullptr)
-        {
-            const std::size_t bytes = static_cast<std::size_t>(base.width) * 4
-                * static_cast<std::size_t>(base.height);
-            if (base.bgra.size() >= bytes)
-            {
-                std::memcpy(bits, base.bgra.data(), bytes);
-            }
-
-            state.baseDc = ::CreateCompatibleDC(screen);
-            if (state.baseDc != nullptr)
-            {
-                ::SelectObject(state.baseDc, state.baseBitmap);
-            }
-        }
-        ::ReleaseDC(nullptr, screen);
-    }
-
-    // Over the pixels the user just selected, so the picture does not appear to jump somewhere
-    // else. It is clamped into the monitor's work area because a selection against the top edge
-    // would otherwise put the window's title off screen.
-    int left = static_cast<int>(base.screenRect.left);
-    int top = static_cast<int>(base.screenRect.top);
-
-    MONITORINFO monitor{};
-    monitor.cbSize = sizeof(monitor);
-    if (::GetMonitorInfoW(::MonitorFromRect(&base.screenRect, MONITOR_DEFAULTTONEAREST), &monitor)
-        != FALSE)
-    {
-        const int workLeft = static_cast<int>(monitor.rcWork.left);
-        const int workTop = static_cast<int>(monitor.rcWork.top);
-        left = std::clamp(left, workLeft,
-            std::max(workLeft, static_cast<int>(monitor.rcWork.right) - base.width));
-        top = std::clamp(top, workTop,
-            std::max(workTop, static_cast<int>(monitor.rcWork.bottom) - base.height));
-    }
-
-    ::SetWindowPos(window, HWND_TOPMOST, left, top, base.width, base.height,
-        SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    // Exactly over the pixels the user selected, and nowhere else: the window is the rectangle, so
+    // it cannot be nudged into the monitor's work area without the picture sliding off the content
+    // it was cut from.
+    ::SetWindowPos(window, HWND_TOPMOST, frame.origin.x + region.left,
+        frame.origin.y + region.top, width, height, SWP_SHOWWINDOW | SWP_NOACTIVATE);
     ::UpdateWindow(window);
+
+    // The band around the picture. Its own window, and click-through: it is chrome, and the
+    // picture's window is the picture - it has nowhere to paint a border outside itself.
+    state.ring = ::CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, kRingClass,
+        L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, instance, nullptr);
+    if (state.ring != nullptr)
+    {
+        // Placed first, shown second: a band that appears unshaped for one frame flashes as a
+        // solid block over the desktop.
+        PlaceRing(state);
+        ::ShowWindow(state.ring, SW_SHOWNOACTIVATE);
+    }
 
     // The toolbar: a translucent popup owned by the picture window, which is what keeps it above
     // its owner without either of them fighting for the top of the z-order.
@@ -2070,16 +2518,12 @@ AnnotatedCapture AnnotateCapture(HINSTANCE instance, const CapturedImage& base)
     {
         ::DestroyWindow(state.bar);
     }
+    if (state.ring != nullptr)
+    {
+        ::DestroyWindow(state.ring);
+    }
     ::DestroyWindow(window);
 
-    if (state.baseDc != nullptr)
-    {
-        ::DeleteDC(state.baseDc);
-    }
-    if (state.baseBitmap != nullptr)
-    {
-        ::DeleteObject(state.baseBitmap);
-    }
     if (state.textFont != nullptr)
     {
         ::DeleteObject(state.textFont);

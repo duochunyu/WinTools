@@ -41,6 +41,10 @@ constexpr unsigned kScrim = 150;
 /// Below this, the drag is a click that was meant to cancel, not a selection.
 constexpr int kMinimumDrag = 8;
 
+/// Thickness of the band marking the selection, in pixels. Drawn outside the selection: the frame
+/// is chrome, and chrome does not get to cover the shot.
+constexpr int kFrameWidth = 4;
+
 RECT Normalise(POINT from, POINT to)
 {
     return RECT{ std::min(from.x, to.x), std::min(from.y, to.y), std::max(from.x, to.x),
@@ -371,11 +375,11 @@ bool BuildBackdrop(int x, int y, int width, int height, Backdrop& backdrop)
     return true;
 }
 
-/// Cuts the selected rectangle out of the frozen frame and encodes it.
+/// Cuts a rectangle out of the frozen frame and encodes it as PNG.
 ///
 /// No second grab of the screen: what the user outlined is what was on screen when the selection
 /// started, which is also what they were looking at while they dragged it.
-bool CropToPng(const Backdrop& backdrop, const RECT& region, int maxWidth, CapturedImage& image)
+bool CropToPng(const CaptureFrame& frame, const RECT& region, int maxWidth, CapturedImage& image)
 {
     const int width = RegionWidth(region);
     const int height = RegionHeight(region);
@@ -385,22 +389,22 @@ bool CropToPng(const Backdrop& backdrop, const RECT& region, int maxWidth, Captu
     }
 
     void* bits = nullptr;
-    HBITMAP crop = CreateTopDownDib(backdrop.brightDc, width, height, &bits);
+    HBITMAP crop = CreateTopDownDib(frame.dc, width, height, &bits);
     if (crop == nullptr)
     {
         return false;
     }
 
-    const HDC memory = ::CreateCompatibleDC(backdrop.brightDc);
+    const HDC memory = ::CreateCompatibleDC(frame.dc);
     const HGDIOBJ old = ::SelectObject(memory, crop);
-    ::BitBlt(memory, 0, 0, width, height, backdrop.brightDc, region.left, region.top, SRCCOPY);
+    ::BitBlt(memory, 0, 0, width, height, frame.dc, region.left, region.top, SRCCOPY);
     ::SelectObject(memory, old);
     ::DeleteDC(memory);
 
     int finalWidth = width;
     int finalHeight = height;
     void* finalBits = nullptr;
-    crop = ScaleDown(backdrop.brightDc, crop, bits, width, height, maxWidth, &finalBits, finalWidth,
+    crop = ScaleDown(frame.dc, crop, bits, width, height, maxWidth, &finalBits, finalWidth,
         finalHeight);
 
     const bool ok = EncodePngBits(finalBits, finalWidth, finalHeight, image.png);
@@ -421,126 +425,21 @@ bool CropToPng(const Backdrop& backdrop, const RECT& region, int maxWidth, Captu
     return ok;
 }
 
-/// What the pointer is doing to the rectangle.
-enum class Grab
-{
-    None,
-    /// A fresh rubber band.
-    New,
-    /// Carrying the whole rectangle.
-    Move,
-    Left,
-    Right,
-    Top,
-    Bottom,
-    TopLeft,
-    TopRight,
-    BottomLeft,
-    BottomRight,
-};
-
 /// The rectangle selector. One instance at a time, so the window procedure can find it.
+///
+/// One drag is the whole selection: the press starts the band, the drag shapes it, and the release
+/// ends it. There is no adjustment state afterwards - the annotation editor owns the rectangle
+/// from that point, because that is the window the user is looking at while they mark it up.
 struct SelectionState
 {
     RECT rect{};
-    RECT grabbed{};   // the rectangle as it was when the drag started
-    POINT origin{};
     POINT anchor{};
-    Grab grab{ Grab::None };
-    /// False until the first drag has produced something worth adjusting.
-    bool adjustable{};
+    bool drawing{};
     bool finished{};
     bool cancelled{ true };
     HWND window{};
     const Backdrop* backdrop{};
 };
-
-/// The eight grips on the frame. Nine pixels is about the smallest square that still reads as a
-/// handle; the hit test below is more forgiving than the square itself, because hitting a 9 px
-/// target with a mouse is a different task from seeing it.
-constexpr int kHandleSize = 9;
-constexpr int kHandleReach = kHandleSize / 2 + 3;
-
-POINT HandleCentre(const RECT& box, Grab grab)
-{
-    int x = box.left;
-    if (grab == Grab::Right || grab == Grab::TopRight || grab == Grab::BottomRight)
-    {
-        x = box.right;
-    }
-    else if (grab == Grab::Top || grab == Grab::Bottom)
-    {
-        x = (box.left + box.right) / 2;
-    }
-
-    int y = box.top;
-    if (grab == Grab::Bottom || grab == Grab::BottomLeft || grab == Grab::BottomRight)
-    {
-        y = box.bottom;
-    }
-    else if (grab == Grab::Left || grab == Grab::Right)
-    {
-        y = (box.top + box.bottom) / 2;
-    }
-
-    return POINT{ x, y };
-}
-
-Grab GrabAt(const RECT& box, POINT at)
-{
-    // Corners first: they overlap the edge handles at the ends of a small selection, and the corner
-    // is the one the user is aiming at when they go for a corner.
-    constexpr Grab kCorners[] = { Grab::TopLeft, Grab::TopRight, Grab::BottomLeft,
-        Grab::BottomRight };
-    for (const Grab grab : kCorners)
-    {
-        const POINT centre = HandleCentre(box, grab);
-        if (std::abs(at.x - centre.x) <= kHandleReach && std::abs(at.y - centre.y) <= kHandleReach)
-        {
-            return grab;
-        }
-    }
-
-    constexpr Grab kEdges[] = { Grab::Left, Grab::Right, Grab::Top, Grab::Bottom };
-    for (const Grab grab : kEdges)
-    {
-        const POINT centre = HandleCentre(box, grab);
-        if (std::abs(at.x - centre.x) <= kHandleReach && std::abs(at.y - centre.y) <= kHandleReach)
-        {
-            return grab;
-        }
-    }
-
-    if (at.x > box.left && at.x < box.right && at.y > box.top && at.y < box.bottom)
-    {
-        return Grab::Move;
-    }
-
-    return Grab::None;
-}
-
-LPWSTR CursorFor(Grab grab)
-{
-    switch (grab)
-    {
-        case Grab::Left:
-        case Grab::Right:
-            return IDC_SIZEWE;
-        case Grab::Top:
-        case Grab::Bottom:
-            return IDC_SIZENS;
-        case Grab::TopLeft:
-        case Grab::BottomRight:
-            return IDC_SIZENWSE;
-        case Grab::TopRight:
-        case Grab::BottomLeft:
-            return IDC_SIZENESW;
-        case Grab::Move:
-            return IDC_SIZEALL;
-        default:
-            return IDC_CROSS;
-    }
-}
 
 // A frame is a 2 px pen plus a label that can sit above the selection and be wider than it. The
 // rectangle we dirty on each move is the union of the old and the new selection, grown enough to
@@ -568,6 +467,30 @@ RECT FrameDamage(const RECT& oldSelection, const RECT& newSelection)
     return dirty;
 }
 
+/// Keeps a rectangle inside the frozen frame.
+///
+/// The pointer is captured while dragging, so it can be outside the window: a selection that runs
+/// off the edge of the desktop would later be cropped from coordinates the backdrop does not have.
+RECT ClampToLimits(RECT box, const RECT& limits)
+{
+    if (limits.right <= limits.left || limits.bottom <= limits.top)
+    {
+        return box;
+    }
+
+    box.left = std::clamp(box.left, limits.left, limits.right);
+    box.top = std::clamp(box.top, limits.top, limits.bottom);
+    box.right = std::clamp(box.right, limits.left, limits.right);
+    box.bottom = std::clamp(box.bottom, limits.top, limits.bottom);
+    return box;
+}
+
+/// Whether a rectangle is big enough to be a selection rather than a stray click.
+bool UsableSelection(const RECT& rect)
+{
+    return RegionWidth(rect) >= kMinimumDrag && RegionHeight(rect) >= kMinimumDrag;
+}
+
 SelectionState* g_selection = nullptr;
 
 void DrawLabel(HDC dc, const RECT& selection)
@@ -579,11 +502,10 @@ void DrawLabel(HDC dc, const RECT& selection)
         return;
     }
 
-    // The size and the way out, in one strip: after the first drag the rectangle is already usable,
-    // and a hint that only appears in a help file is a hint nobody reads.
-    const std::wstring text =
-        util::i18n::Format(L"{} × {}   ·   {}   ·   {}", width, height,
-            util::i18n::Text(L"拖动边角调整"), util::i18n::Text(L"双击或回车确认"));
+    // The size, and what ends it. Releasing the button is the confirmation now, so the hint has to
+    // say so - otherwise the user goes looking for a second click that no longer exists.
+    const std::wstring text = util::i18n::Format(L"{} × {}   ·   {}", width, height,
+        util::i18n::Text(L"松开即完成框选"));
 
     HDC measure = dc;
     const HGDIOBJ oldFont = ::SelectObject(measure, ::GetStockObject(DEFAULT_GUI_FONT));
@@ -616,30 +538,6 @@ void DrawLabel(HDC dc, const RECT& selection)
     ::SelectObject(measure, oldFont);
 }
 
-void DrawHandles(HDC dc, const RECT& selection)
-{
-    constexpr Grab kAll[] = { Grab::TopLeft, Grab::Top, Grab::TopRight, Grab::Right, Grab::BottomRight,
-        Grab::Bottom, Grab::BottomLeft, Grab::Left };
-
-    const HBRUSH fill = ::CreateSolidBrush(kAccent);
-    const HPEN edge = ::CreatePen(PS_SOLID, 1, RGB(0x1A, 0x1A, 0x1E));
-    const HGDIOBJ oldBrush = ::SelectObject(dc, fill);
-    const HGDIOBJ oldPen = ::SelectObject(dc, edge);
-
-    for (const Grab grab : kAll)
-    {
-        const POINT centre = HandleCentre(selection, grab);
-        RECT handle{ centre.x - kHandleSize / 2, centre.y - kHandleSize / 2,
-            centre.x + kHandleSize / 2, centre.y + kHandleSize / 2 };
-        ::Rectangle(dc, handle.left, handle.top, handle.right, handle.bottom);
-    }
-
-    ::SelectObject(dc, oldPen);
-    ::SelectObject(dc, oldBrush);
-    ::DeleteObject(edge);
-    ::DeleteObject(fill);
-}
-
 LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
 {
     SelectionState* state = g_selection;
@@ -647,14 +545,7 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     switch (message)
     {
         case WM_SETCURSOR:
-            if (LOWORD(lparam) == HTCLIENT && state != nullptr && state->adjustable)
-            {
-                POINT cursor{};
-                ::GetCursorPos(&cursor);
-                ::ScreenToClient(window, &cursor);
-                ::SetCursor(::LoadCursorW(nullptr, CursorFor(GrabAt(state->rect, cursor))));
-                return TRUE;
-            }
+            // One gesture, one cursor: the whole overlay is a target to start a drag on.
             ::SetCursor(::LoadCursorW(nullptr, IDC_CROSS));
             return TRUE;
 
@@ -667,22 +558,11 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 const POINT here{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
                 const RECT previous = state->rect;
 
-                // A press on a grip resizes; a press inside carries the rectangle; anywhere else
-                // starts over, which is what a user does after selecting the wrong window.
-                state->grab = state->adjustable ? GrabAt(state->rect, here) : Grab::New;
-                if (state->grab == Grab::None)
-                {
-                    state->grab = Grab::New;
-                }
-
+                // Every press starts a new band. There is nothing to adjust here any more: the
+                // rectangle the user is about to get is the one the editor will keep refining.
                 state->anchor = here;
-                state->grabbed = state->rect;
-
-                if (state->grab == Grab::New)
-                {
-                    state->adjustable = false;
-                    state->rect = RECT{ here.x, here.y, here.x, here.y };
-                }
+                state->rect = RECT{ here.x, here.y, here.x, here.y };
+                state->drawing = true;
 
                 ::SetCapture(window);
                 const RECT dirty = FrameDamage(previous, state->rect);
@@ -691,7 +571,7 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             return 0;
 
         case WM_MOUSEMOVE:
-            if (state == nullptr || state->grab == Grab::None)
+            if (state == nullptr || !state->drawing)
             {
                 return 0;
             }
@@ -699,78 +579,10 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 const POINT here{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
                 const RECT previous = state->rect;
 
-                RECT limits{ 0, 0, 0, 0 };
-                if (state->backdrop != nullptr)
-                {
-                    limits = RECT{ 0, 0, state->backdrop->width, state->backdrop->height };
-                }
-
-                switch (state->grab)
-                {
-                    case Grab::New:
-                        state->rect = Normalise(state->anchor, here);
-                        break;
-
-                    case Grab::Move:
-                    {
-                        const int dx = here.x - state->anchor.x;
-                        const int dy = here.y - state->anchor.y;
-                        RECT moved = state->grabbed;
-                        ::OffsetRect(&moved, dx, dy);
-                        // Pushed back inside rather than clamped edge by edge, so the rectangle
-                        // keeps its size when it hits the side of the screen.
-                        if (moved.left < limits.left)
-                        {
-                            ::OffsetRect(&moved, limits.left - moved.left, 0);
-                        }
-                        if (moved.top < limits.top)
-                        {
-                            ::OffsetRect(&moved, 0, limits.top - moved.top);
-                        }
-                        if (moved.right > limits.right)
-                        {
-                            ::OffsetRect(&moved, limits.right - moved.right, 0);
-                        }
-                        if (moved.bottom > limits.bottom)
-                        {
-                            ::OffsetRect(&moved, 0, limits.bottom - moved.bottom);
-                        }
-                        state->rect = moved;
-                        break;
-                    }
-
-                    default:
-                    {
-                        RECT box = state->grabbed;
-                        if (state->grab == Grab::Left || state->grab == Grab::TopLeft
-                            || state->grab == Grab::BottomLeft)
-                        {
-                            box.left = std::min(here.x, box.right - kMinimumDrag);
-                        }
-                        if (state->grab == Grab::Right || state->grab == Grab::TopRight
-                            || state->grab == Grab::BottomRight)
-                        {
-                            box.right = std::max(here.x, box.left + kMinimumDrag);
-                        }
-                        if (state->grab == Grab::Top || state->grab == Grab::TopLeft
-                            || state->grab == Grab::TopRight)
-                        {
-                            box.top = std::min(here.y, box.bottom - kMinimumDrag);
-                        }
-                        if (state->grab == Grab::Bottom || state->grab == Grab::BottomLeft
-                            || state->grab == Grab::BottomRight)
-                        {
-                            box.bottom = std::max(here.y, box.top + kMinimumDrag);
-                        }
-
-                        box.left = std::max(box.left, limits.left);
-                        box.top = std::max(box.top, limits.top);
-                        box.right = std::min(box.right, limits.right);
-                        box.bottom = std::min(box.bottom, limits.bottom);
-                        state->rect = box;
-                        break;
-                    }
-                }
+                // The pointer is captured, so it can leave the frame; the rectangle is clipped to
+                // what the frozen desktop actually covers.
+                state->rect = ClampToLimits(Normalise(state->anchor, here), RECT{ 0, 0,
+                    state->backdrop->width, state->backdrop->height });
 
                 const RECT dirty = FrameDamage(previous, state->rect);
                 ::InvalidateRect(window, &dirty, FALSE);
@@ -778,31 +590,37 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             return 0;
 
         case WM_LBUTTONUP:
-            if (state == nullptr || state->grab == Grab::None)
+            if (state == nullptr || !state->drawing)
             {
                 return 0;
             }
-            state->grab = Grab::None;
-            ::ReleaseCapture();
-
-            // A rectangle that is too small to be anything but a stray click drops back to nothing
-            // and the user starts over, rather than being handed a two-pixel capture.
-            state->adjustable = RegionWidth(state->rect) >= kMinimumDrag
-                && RegionHeight(state->rect) >= kMinimumDrag;
-            if (!state->adjustable)
             {
-                state->rect = RECT{};
-            }
-            ::InvalidateRect(window, nullptr, FALSE);
-            return 0;
+                state->drawing = false;
+                ::ReleaseCapture();
 
-        case WM_LBUTTONDBLCLK:
-            // Double-click confirms. The pair of single clicks before it is harmless: with nothing
-            // selected they leave an empty rectangle, which is exactly the state this returns to.
-            if (state != nullptr && state->adjustable)
-            {
-                state->cancelled = false;
-                state->finished = true;
+                // The release point is the second corner, not the last WM_MOUSEMOVE: a drag that
+                // ends outside the window does not always deliver one last move message.
+                const POINT here{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+                if (state->backdrop != nullptr)
+                {
+                    state->rect = ClampToLimits(Normalise(state->anchor, here),
+                        RECT{ 0, 0, state->backdrop->width, state->backdrop->height });
+                }
+
+                if (UsableSelection(state->rect))
+                {
+                    // Releasing is the whole decision. Nothing waits for a confirmation click.
+                    state->cancelled = false;
+                    state->finished = true;
+                }
+                else
+                {
+                    // Too small to be anything but a stray click: nothing selected, and the user
+                    // gets the overlay back to try again.
+                    state->rect = RECT{};
+                }
+
+                ::InvalidateRect(window, nullptr, FALSE);
             }
             return 0;
 
@@ -816,18 +634,9 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             return 0;
 
         case WM_KEYDOWN:
-            if (state == nullptr)
-            {
-                return 0;
-            }
-            if (wparam == VK_ESCAPE)
+            if (state != nullptr && wparam == VK_ESCAPE)
             {
                 state->cancelled = true;
-                state->finished = true;
-            }
-            else if (wparam == VK_RETURN && state->adjustable)
-            {
-                state->cancelled = false;
                 state->finished = true;
             }
             return 0;
@@ -871,21 +680,28 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                                 bright.top, SRCCOPY);
                         }
 
-                        const HPEN pen = ::CreatePen(PS_SOLID, 2, kAccent);
+                        // The frame sits outside the selection, so the pixels the user is about to
+                        // keep are never covered by the chrome that marks them. Four pixels of
+                        // accent with a dark hairline along its outside edge: a 2 px line straddling
+                        // the edge was invisible against anything busy.
+                        RECT band = selection;
+                        ::InflateRect(&band, kFrameWidth / 2, kFrameWidth / 2);
+
+                        const HPEN pen = ::CreatePen(PS_SOLID, kFrameWidth, kAccent);
                         const HGDIOBJ oldPen = ::SelectObject(dc, pen);
                         const HGDIOBJ oldBrush = ::SelectObject(dc, ::GetStockObject(NULL_BRUSH));
-                        ::Rectangle(dc, selection.left, selection.top, selection.right,
-                            selection.bottom);
+                        ::Rectangle(dc, band.left, band.top, band.right, band.bottom);
                         ::SelectObject(dc, oldBrush);
                         ::SelectObject(dc, oldPen);
                         ::DeleteObject(pen);
 
-                        DrawLabel(dc, selection);
+                        RECT outline = selection;
+                        ::InflateRect(&outline, kFrameWidth, kFrameWidth);
+                        const HBRUSH ink = ::CreateSolidBrush(kLabelInk);
+                        ::FrameRect(dc, &outline, ink);
+                        ::DeleteObject(ink);
 
-                        if (state->adjustable && state->grab != Grab::New)
-                        {
-                            DrawHandles(dc, selection);
-                        }
+                        DrawLabel(dc, selection);
                     }
                 }
 
@@ -949,8 +765,10 @@ bool EncodePng(const void* bits, int width, int height, std::vector<std::uint8_t
     return EncodePngBits(const_cast<void*>(bits), width, height, out);
 }
 
-bool PickRegion(HINSTANCE instance, CapturedImage& image, int maxWidth)
+bool PickFrozen(HINSTANCE instance, CaptureFrame& frame)
 {
+    frame = CaptureFrame{};
+
     if (detail::g_captureActive)
     {
         util::LogWarn(L"screen capture: a selection is already on screen, ignoring this request");
@@ -980,9 +798,6 @@ bool PickRegion(HINSTANCE instance, CapturedImage& image, int maxWidth)
     {
         WNDCLASSEXW windowClass{};
         windowClass.cbSize = sizeof(windowClass);
-        // CS_DBLCLKS: without it a double click arrives as two separate presses and the "confirm
-        // with a double click" shortcut never fires.
-        windowClass.style = CS_DBLCLKS;
         windowClass.lpfnWndProc = &OverlayProc;
         windowClass.hInstance = instance;
         windowClass.hCursor = ::LoadCursorW(nullptr, IDC_CROSS);
@@ -992,6 +807,7 @@ bool PickRegion(HINSTANCE instance, CapturedImage& image, int maxWidth)
             && ::GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
         {
             util::LogError(L"screen capture: cannot register the overlay class");
+            DestroyBackdrop(backdrop);
             return false;
         }
 
@@ -1043,17 +859,116 @@ bool PickRegion(HINSTANCE instance, CapturedImage& image, int maxWidth)
     ::DestroyWindow(overlay);
     g_selection = nullptr;
 
-    const bool ok = !cancelled && CropToPng(backdrop, selection, maxWidth, image);
-    DestroyBackdrop(backdrop);
-
-    if (ok)
+    if (!cancelled)
     {
-        // The backdrop was grabbed from the virtual screen's origin, so the selection has to be
-        // shifted back into screen coordinates before anyone tries to put a window on it.
-        image.screenRect = RECT{ originX + selection.left, originY + selection.top,
-            originX + selection.right, originY + selection.bottom };
+        // The bright frame leaves with the caller: the annotation editor crops from it again every
+        // time the rectangle changes. The dim copy stays here, where it belongs.
+        frame.dc = backdrop.brightDc;
+        frame.width = backdrop.width;
+        frame.height = backdrop.height;
+        frame.selection = selection;
+        frame.origin = POINT{ originX, originY };
+
+        backdrop.brightDc = nullptr;
+        backdrop.bright = nullptr;
     }
 
+    DestroyBackdrop(backdrop);
+    return !cancelled;
+}
+
+void DestroyCaptureFrame(CaptureFrame& frame)
+{
+    if (frame.dc != nullptr)
+    {
+        // Deleting the DC is what releases the bitmap that is still selected into it.
+        ::DeleteDC(frame.dc);
+        frame.dc = nullptr;
+    }
+
+    frame = CaptureFrame{};
+}
+
+bool CropFrame(const CaptureFrame& frame, const RECT& region, CapturedImage& image)
+{
+    const int width = RegionWidth(region);
+    const int height = RegionHeight(region);
+    if (frame.dc == nullptr || width <= 0 || height <= 0)
+    {
+        return false;
+    }
+
+    void* bits = nullptr;
+    HBITMAP crop = CreateTopDownDib(frame.dc, width, height, &bits);
+    if (crop == nullptr)
+    {
+        return false;
+    }
+
+    const HDC memory = ::CreateCompatibleDC(frame.dc);
+    const HGDIOBJ old = ::SelectObject(memory, crop);
+    ::BitBlt(memory, 0, 0, width, height, frame.dc, region.left, region.top, SRCCOPY);
+    ::SelectObject(memory, old);
+    ::DeleteDC(memory);
+
+    const std::size_t bytes = static_cast<std::size_t>(width) * 4 * static_cast<std::size_t>(height);
+    const auto* pixels = static_cast<const std::uint8_t*>(bits);
+    image.bgra.assign(pixels, pixels + bytes);
+    image.width = width;
+    image.height = height;
+    image.screenRect = RECT{ frame.origin.x + region.left, frame.origin.y + region.top,
+        frame.origin.x + region.right, frame.origin.y + region.bottom };
+
+    ::DeleteObject(crop);
+    return true;
+}
+
+bool ShrinkCapture(CapturedImage& image, int maxWidth)
+{
+    if (maxWidth <= 0 || image.width <= maxWidth)
+    {
+        return true;
+    }
+
+    const std::size_t bytes = static_cast<std::size_t>(image.width) * 4
+        * static_cast<std::size_t>(image.height);
+    if (image.bgra.size() < bytes)
+    {
+        return false;
+    }
+
+    const HDC screen = ::GetDC(nullptr);
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateTopDownDib(screen, image.width, image.height, &bits);
+    if (bitmap == nullptr)
+    {
+        ::ReleaseDC(nullptr, screen);
+        return false;
+    }
+
+    std::memcpy(bits, image.bgra.data(), bytes);
+
+    int outWidth = image.width;
+    int outHeight = image.height;
+    void* outBits = nullptr;
+    bitmap = ScaleDown(screen, bitmap, bits, image.width, image.height, maxWidth, &outBits, outWidth,
+        outHeight);
+    ::ReleaseDC(nullptr, screen);
+
+    std::vector<std::uint8_t> png;
+    bool ok = EncodePngBits(outBits, outWidth, outHeight, png);
+    if (ok)
+    {
+        const std::size_t outBytes = static_cast<std::size_t>(outWidth) * 4
+            * static_cast<std::size_t>(outHeight);
+        const auto* pixels = static_cast<const std::uint8_t*>(outBits);
+        image.bgra.assign(pixels, pixels + outBytes);
+        image.png = std::move(png);
+        image.width = outWidth;
+        image.height = outHeight;
+    }
+
+    ::DeleteObject(bitmap);
     return ok;
 }
 
@@ -1182,15 +1097,19 @@ CaptureOutcome TakeScreenshot(HINSTANCE instance)
         return outcome;
     }
 
-    // Native resolution: the picture is going to be pasted or saved somewhere the user cares
-    // about, and the note-sized cap only exists to keep RTF bodies small.
-    CapturedImage picked;
-    if (!PickRegion(instance, picked))
+    // The frozen frame, not a finished picture: the editor keeps cropping from it while the user
+    // annotates, so the rectangle can still move and resize until the final double click.
+    CaptureFrame frame;
+    if (!PickFrozen(instance, frame))
     {
         return outcome;
     }
 
-    AnnotatedCapture edited = AnnotateCapture(instance, picked);
+    AnnotatedCapture edited = AnnotateCapture(instance, frame);
+
+    // The picture the editor returns is a copy; the frame it cropped from is ours to release.
+    DestroyCaptureFrame(frame);
+
     if (!edited.confirmed)
     {
         return outcome;
