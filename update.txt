@@ -1,8 +1,8 @@
 schema=1
-version=0.4.0
-size=1348096
-sha256=1309d8ab1fe74300fe69950c3bdc20328c99004eaccc053da360e0070284148f
-url=https://gitee.com/YingKeWangLuo_admin/main/releases/download/v0.4.0/WinTools.exe
-urlGithub=https://github.com/duochunyu/WinTools/releases/download/v0.4.0/WinTools.exe
-notes.zh=优化截图功能：框选可调大小，可标注箭头/方框/文字/打码，托盘菜单显示快捷键
-notes.en=Better screenshots - resizable selection, arrows, shapes, text and redaction, plus shortcut hints in the tray menu
+version=0.4.1
+size=1351680
+sha256=5824ff7731cd338f72b0b796f1e6d383dab6cb49c97d1733038b54d7d1736699
+url=https://gitee.com/YingKeWangLuo_admin/main/releases/download/v0.4.1/WinTools.exe
+urlGithub=https://github.com/duochunyu/WinTools/releases/download/v0.4.1/WinTools.exe
+notes.zh=一次截图只要一次双击：拉框松手直接进标注，框随时可改、改小自动裁掉框外标注，选区边框外扩更显眼
+notes.en=One double click per screenshot: releasing the drag opens the editor, the area stays adjustable, marks outside are cropped, and the frame is now a visible band around the picture
